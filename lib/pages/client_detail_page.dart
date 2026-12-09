@@ -16,6 +16,7 @@ import '../services/review_server_service.dart';
 import 'quote_editor_page.dart';
 import 'enquiry_invoice_page.dart';
 import 'pdf_viewer_page.dart';
+import 'quote_sign_share_sheet.dart';
 import 'signature_page.dart';
 import 'project_quickbook_page.dart';
 import '../widgets/money_text.dart';
@@ -303,7 +304,49 @@ class _ClientDetailPageState extends State<ClientDetailPage> with SingleTickerPr
                     Row(
                       mainAxisSize: MainAxisSize.min,
                       children: [
-                        if (isSigned) ...[
+                        if (q.needsResign) ...[
+                          Container(
+                            padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
+                            margin: const EdgeInsets.only(right: 6),
+                            decoration: BoxDecoration(
+                              color: Colors.orange.withValues(alpha: 0.18),
+                              borderRadius: BorderRadius.circular(8),
+                              border: Border.all(color: Colors.orangeAccent),
+                            ),
+                            child: const Text('Updated · Re-sign',
+                                style: TextStyle(color: Colors.orangeAccent, fontSize: 10, fontWeight: FontWeight.bold)),
+                          ),
+                        ] else if (isSigned && q.updatedAt != null) ...[
+                          Container(
+                            padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
+                            margin: const EdgeInsets.only(right: 6),
+                            decoration: BoxDecoration(
+                              color: const Color(0xFF10B981).withValues(alpha: 0.2),
+                              borderRadius: BorderRadius.circular(8),
+                              border: Border.all(color: const Color(0xFF10B981)),
+                            ),
+                            child: const Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Icon(Icons.check_circle, color: Color(0xFF10B981), size: 12),
+                                SizedBox(width: 4),
+                                Text('Updated & Signed', style: TextStyle(color: Color(0xFF10B981), fontSize: 10.5, fontWeight: FontWeight.bold)),
+                              ],
+                            ),
+                          ),
+                        ] else if (q.updatedAt != null) ...[
+                          Container(
+                            padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
+                            margin: const EdgeInsets.only(right: 6),
+                            decoration: BoxDecoration(
+                              color: const Color(0xFF38BDF8).withValues(alpha: 0.14),
+                              borderRadius: BorderRadius.circular(8),
+                              border: Border.all(color: const Color(0xFF38BDF8).withValues(alpha: 0.6)),
+                            ),
+                            child: const Text('Updated',
+                                style: TextStyle(color: Color(0xFF38BDF8), fontSize: 10, fontWeight: FontWeight.bold)),
+                          ),
+                        ] else if (isSigned) ...[
                           Container(
                             padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
                             margin: const EdgeInsets.only(right: 6),
@@ -453,6 +496,31 @@ class _ClientDetailPageState extends State<ClientDetailPage> with SingleTickerPr
                     Row(
                       mainAxisSize: MainAxisSize.min,
                       children: [
+                        if (inv.needsResign) ...[
+                          Container(
+                            padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
+                            margin: const EdgeInsets.only(right: 6),
+                            decoration: BoxDecoration(
+                              color: Colors.orange.withValues(alpha: 0.18),
+                              borderRadius: BorderRadius.circular(8),
+                              border: Border.all(color: Colors.orangeAccent),
+                            ),
+                            child: const Text('Updated · Re-sign',
+                                style: TextStyle(color: Colors.orangeAccent, fontSize: 10, fontWeight: FontWeight.bold)),
+                          ),
+                        ] else if (inv.updatedAt != null) ...[
+                          Container(
+                            padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
+                            margin: const EdgeInsets.only(right: 6),
+                            decoration: BoxDecoration(
+                              color: const Color(0xFF38BDF8).withValues(alpha: 0.14),
+                              borderRadius: BorderRadius.circular(8),
+                              border: Border.all(color: const Color(0xFF38BDF8).withValues(alpha: 0.6)),
+                            ),
+                            child: const Text('Updated',
+                                style: TextStyle(color: Color(0xFF38BDF8), fontSize: 10, fontWeight: FontWeight.bold)),
+                          ),
+                        ],
                         if (isSigned) ...[
                           Container(
                             padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
@@ -759,7 +827,7 @@ class _ClientDetailPageState extends State<ClientDetailPage> with SingleTickerPr
               subtitle: const Text('Client opens link in their browser, signs, and signature appears here automatically', style: TextStyle(color: _cW70, fontSize: 12)),
               onTap: () {
                 Navigator.pop(context);
-                _showQuoteReviewLinkDialog(context, quote, state);
+                openQuoteReviewLinkFlow(context, quote, state);
               },
             ),
             const SizedBox(height: 6),
@@ -772,8 +840,14 @@ class _ClientDetailPageState extends State<ClientDetailPage> with SingleTickerPr
               ),
               title: const Text('Capture Signature Now', style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold)),
               subtitle: const Text('Client signs on this device, generates a certified PDF', style: TextStyle(color: _cW70, fontSize: 12)),
-              onTap: () {
+              onTap: () async {
                 Navigator.pop(context);
+                final ok = await confirmReplaceSignatureIfSigned(
+                  context,
+                  quote,
+                  isResendLink: false,
+                );
+                if (!ok || !context.mounted) return;
                 Navigator.push(
                   context,
                   MaterialPageRoute(builder: (_) => SignaturePage(quote: quote)),
@@ -828,6 +902,7 @@ class _ClientDetailPageState extends State<ClientDetailPage> with SingleTickerPr
   }
 
   void _showQuoteReviewLinkDialog(BuildContext context, Quote quote, AppState state) {
+    state.refreshShareToken(quote.id);
     CloudSyncService().saveQuote(quote);
     final server = ReviewServerService();
     final url = server.getReviewUrl(type: 'quote', id: quote.id);
@@ -1038,6 +1113,7 @@ class _ClientDetailPageState extends State<ClientDetailPage> with SingleTickerPr
   }
 
   void _showInvoiceReviewLinkDialogCd(BuildContext context, Invoice invoice, AppState state) {
+    state.refreshInvoiceShareToken(invoice.id);
     CloudSyncService().saveInvoice(invoice);
     final server = ReviewServerService();
     final url = server.getReviewUrl(type: 'invoice', id: invoice.id);

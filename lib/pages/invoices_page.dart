@@ -366,6 +366,7 @@ class _InvoicesPageState extends State<InvoicesPage> {
   }
 
   void _showInvoiceReviewLinkDialog(BuildContext context, Invoice invoice, AppState state) {
+    state.refreshInvoiceShareToken(invoice.id);
     CloudSyncService().saveInvoice(invoice);
     final server = ReviewServerService();
     final url = server.getReviewUrl(type: 'invoice', id: invoice.id);

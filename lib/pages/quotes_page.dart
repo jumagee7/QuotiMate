@@ -494,7 +494,61 @@ class _QuoteCard extends StatelessWidget {
                       ),
                     ),
 
-                    if (isSigned) ...[
+                    if (q.needsResign) ...[
+                      Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                        margin: const EdgeInsets.only(right: 6),
+                        decoration: BoxDecoration(
+                          color: Colors.orange.withValues(alpha: 0.18),
+                          borderRadius: BorderRadius.circular(8),
+                          border: Border.all(color: Colors.orangeAccent),
+                        ),
+                        child: const Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(Icons.update_rounded, color: Colors.orangeAccent, size: 12),
+                            SizedBox(width: 4),
+                            Text('Updated · Re-sign', style: TextStyle(color: Colors.orangeAccent, fontSize: 10.5, fontWeight: FontWeight.bold)),
+                          ],
+                        ),
+                      ),
+                    ] else if (isSigned && q.updatedAt != null) ...[
+                      Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                        margin: const EdgeInsets.only(right: 6),
+                        decoration: BoxDecoration(
+                          color: const Color(0xFF10B981).withValues(alpha: 0.2),
+                          borderRadius: BorderRadius.circular(8),
+                          border: Border.all(color: const Color(0xFF10B981)),
+                        ),
+                        child: const Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(Icons.check_circle, color: Color(0xFF10B981), size: 12),
+                            SizedBox(width: 4),
+                            Text('Updated & Signed', style: TextStyle(color: Color(0xFF10B981), fontSize: 10.5, fontWeight: FontWeight.bold)),
+                          ],
+                        ),
+                      ),
+                    ] else if (q.updatedAt != null) ...[
+                      Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                        margin: const EdgeInsets.only(right: 6),
+                        decoration: BoxDecoration(
+                          color: const Color(0xFF38BDF8).withValues(alpha: 0.14),
+                          borderRadius: BorderRadius.circular(8),
+                          border: Border.all(color: const Color(0xFF38BDF8).withValues(alpha: 0.6)),
+                        ),
+                        child: const Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(Icons.update_rounded, color: Color(0xFF38BDF8), size: 12),
+                            SizedBox(width: 4),
+                            Text('Updated', style: TextStyle(color: Color(0xFF38BDF8), fontSize: 10.5, fontWeight: FontWeight.bold)),
+                          ],
+                        ),
+                      ),
+                    ] else if (isSigned) ...[
                       Container(
                         padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
                         margin: const EdgeInsets.only(right: 6),
@@ -558,6 +612,26 @@ class _QuoteCard extends StatelessWidget {
                         ),
                       ],
                     ),
+                    if (q.updatedAt != null)
+                      Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(
+                            Icons.update_rounded,
+                            color: q.needsResign ? Colors.orangeAccent : const Color(0xFF38BDF8),
+                            size: 14,
+                          ),
+                          const SizedBox(width: 4),
+                          Text(
+                            'Updated: ${DateFormat('dd MMM yyyy').format(q.updatedAt!)}',
+                            style: TextStyle(
+                              color: q.needsResign ? Colors.orangeAccent : const Color(0xFF38BDF8),
+                              fontSize: 12,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ],
+                      ),
                     if (totalItems > 0)
                       Row(
                         mainAxisSize: MainAxisSize.min,
@@ -607,10 +681,14 @@ class _QuoteCard extends StatelessWidget {
                         IconButton(
                           icon: Icon(
                             isSigned ? Icons.draw_outlined : Icons.edit_document,
-                            color: isSigned ? const Color(0xFF10B981) : _gold,
+                            color: q.needsResign
+                                ? Colors.orangeAccent
+                                : (isSigned ? const Color(0xFF10B981) : _gold),
                             size: 20,
                           ),
-                          tooltip: isSigned ? 'Signed (Options)' : 'Sign / Share Review',
+                          tooltip: q.needsResign
+                              ? 'Updated — Re-send for Signing'
+                              : (isSigned ? 'Signed (Re-send / Options)' : 'Sign / Share Review'),
                           onPressed: onSignOrShare,
                         ),
                         PopupMenuButton<String>(

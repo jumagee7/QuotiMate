@@ -55,10 +55,27 @@ class ReviewServerService {
     _port = null;
   }
 
-  String getReviewUrl({required String type, required String id}) {
+  String getReviewUrl({required String type, required String id, String? token}) {
     final ip = _localIp ?? 'localhost';
     final p = _port ?? 8080;
-    return 'http://$ip:$p/review?type=$type&id=${Uri.encodeComponent(id)}';
+    var effectiveToken = token;
+    if ((effectiveToken == null || effectiveToken.isEmpty) && _appState != null) {
+      if (type == 'invoice') {
+        effectiveToken = _appState!.invoices
+            .where((i) => i.id == id)
+            .firstOrNull
+            ?.shareToken;
+      } else {
+        effectiveToken = _appState!.quotes
+            .where((q) => q.id == id)
+            .firstOrNull
+            ?.shareToken;
+      }
+    }
+    final tokenParam = (effectiveToken != null && effectiveToken.isNotEmpty)
+        ? '&token=${Uri.encodeComponent(effectiveToken)}'
+        : '';
+    return 'http://$ip:$p/review?type=$type&id=${Uri.encodeComponent(id)}$tokenParam';
   }
 
   Future<String> _findLocalIp() async {
@@ -122,6 +139,7 @@ class ReviewServerService {
 
     final type = request.uri.queryParameters['type'] ?? 'quote';
     final id = request.uri.queryParameters['id'] ?? '';
+    final reqToken = request.uri.queryParameters['token'] ?? '';
     final serverUrl = 'http://$_localIp:$_port';
 
     if (type == 'invoice') {
@@ -129,6 +147,28 @@ class ReviewServerService {
       if (invoice == null) {
         res.statusCode = HttpStatus.notFound;
         res.write('Invoice #$id not found in QuotiMate.');
+        await res.close();
+        return;
+      }
+      // Already-signed invoices are served in read-only signed mode (showing the
+      // existing signature). Unsigned links past their expiry or carrying a
+      // superseded token show the expired page.
+      final alreadySigned = (invoice.signatureData ?? '').isNotEmpty;
+      final expiry = invoice.shareTokenExpiry;
+      final expired = expiry != null && DateTime.now().isAfter(expiry);
+      final tokenMismatch = (invoice.shareToken != null && invoice.shareToken!.isNotEmpty) &&
+          reqToken != invoice.shareToken;
+      if (!alreadySigned && (expired || tokenMismatch)) {
+        res.statusCode = HttpStatus.gone;
+        res.headers.contentType = ContentType('text', 'html', charset: 'utf-8');
+        res.write(_expiredHtml(
+          docType: 'Invoice',
+          docId: id,
+          companyName: _appState!.companyName,
+          alreadySigned: false,
+          signerName: invoice.signerName,
+          signedAt: invoice.signedAt,
+        ));
         await res.close();
         return;
       }
@@ -145,6 +185,29 @@ class ReviewServerService {
     if (quote == null) {
       res.statusCode = HttpStatus.notFound;
       res.write('Quotation #$id not found in QuotiMate.');
+      await res.close();
+      return;
+    }
+
+    // Already-signed quotes are served in read-only signed mode (showing the
+    // existing signature). Unsigned links past their expiry or carrying a
+    // superseded token show the expired page.
+    final alreadySigned = (quote.signatureData ?? '').isNotEmpty;
+    final expiry = quote.shareTokenExpiry;
+    final expired = expiry != null && DateTime.now().isAfter(expiry);
+    final tokenMismatch = (quote.shareToken != null && quote.shareToken!.isNotEmpty) &&
+        reqToken != quote.shareToken;
+    if (!alreadySigned && (expired || tokenMismatch)) {
+      res.statusCode = HttpStatus.gone;
+      res.headers.contentType = ContentType('text', 'html', charset: 'utf-8');
+      res.write(_expiredHtml(
+        docType: 'Quotation',
+        docId: id,
+        companyName: _appState!.companyName,
+        alreadySigned: false,
+        signerName: quote.signerName,
+        signedAt: quote.signedAt,
+      ));
       await res.close();
       return;
     }
@@ -194,7 +257,52 @@ class ReviewServerService {
         return;
       }
 
+      // Verify optional client-computed SHA-256 signature hash if supplied.
+      final submittedHash = text('signatureHash');
+      if (submittedHash != null &&
+          !AppState.verifySignatureHash(sigBase64, submittedHash)) {
+        res.statusCode = HttpStatus.badRequest;
+        res.headers.contentType = ContentType.json;
+        res.write(jsonEncode({'error': 'Signature integrity check failed.'}));
+        await res.close();
+        return;
+      }
+
       final isInvoice = docType.toLowerCase() == 'invoice';
+      final submittedToken = text('shareToken') ?? '';
+
+      // Block submissions against expired, superseded-token, or already-signed links
+      if (isInvoice) {
+        final inv = _appState!.invoices.where((i) => i.id == docId).firstOrNull;
+        if (inv != null) {
+          final alreadySigned = (inv.signatureData ?? '').isNotEmpty;
+          final expiry = inv.shareTokenExpiry;
+          final tokenMismatch = (inv.shareToken != null && inv.shareToken!.isNotEmpty) &&
+              submittedToken != inv.shareToken;
+          if (alreadySigned || tokenMismatch || (expiry != null && DateTime.now().isAfter(expiry))) {
+            res.statusCode = HttpStatus.gone;
+            res.headers.contentType = ContentType.json;
+            res.write(jsonEncode({'error': 'This review link has expired, been replaced, or the document is already signed.'}));
+            await res.close();
+            return;
+          }
+        }
+      } else {
+        final q = _appState!.quotes.where((q) => q.id == docId).firstOrNull;
+        if (q != null) {
+          final alreadySigned = (q.signatureData ?? '').isNotEmpty;
+          final expiry = q.shareTokenExpiry;
+          final tokenMismatch = (q.shareToken != null && q.shareToken!.isNotEmpty) &&
+              submittedToken != q.shareToken;
+          if (alreadySigned || tokenMismatch || (expiry != null && DateTime.now().isAfter(expiry))) {
+            res.statusCode = HttpStatus.gone;
+            res.headers.contentType = ContentType.json;
+            res.write(jsonEncode({'error': 'This review link has expired, been replaced, or the document is already signed.'}));
+            await res.close();
+            return;
+          }
+        }
+      }
       final exists = isInvoice
           ? _appState!.invoices.any((i) => i.id == docId)
           : _appState!.quotes.any((q) => q.id == docId);
@@ -254,5 +362,36 @@ class ReviewServerService {
       res.write(jsonEncode({'error': e.toString()}));
       await res.close();
     }
+  }
+
+  /// A clean "expired / already signed" page shown instead of the signing pad.
+  static String _expiredHtml({
+    required String docType,
+    required String docId,
+    required String companyName,
+    required bool alreadySigned,
+    String? signerName,
+    DateTime? signedAt,
+  }) {
+    final title = alreadySigned ? '✅ Already Signed' : '⏰ Link Expired';
+    final detail = alreadySigned
+        ? 'This $docType was already signed${signerName != null && signerName.isNotEmpty ? ' by <strong>$signerName</strong>' : ''}${signedAt != null ? ' on ${signedAt.toLocal().toString().substring(0, 16)}' : ''}. No further signatures are accepted.'
+        : 'This review link has expired. Please contact $companyName for a fresh link.';
+    return '''<!DOCTYPE html><html lang="en"><head>
+<meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>$title — $docType $docId</title>
+<style>body{font-family:sans-serif;background:#0f172a;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;}
+.card{background:#fff;border-radius:16px;padding:40px 32px;max-width:460px;text-align:center;box-shadow:0 10px 40px rgba(0,0,0,.3);}
+h1{font-size:48px;margin:0 0 12px}h2{color:#1E2733;font-size:22px;margin:0 0 16px}
+p{color:#475569;line-height:1.6;font-size:15px}
+.badge{display:inline-block;padding:6px 16px;border-radius:20px;font-size:13px;font-weight:700;margin-top:20px;}
+.signed{background:#d1fae5;color:#065f46}.expired{background:#fef3c7;color:#92400e}</style></head>
+<body><div class="card">
+<h1>${alreadySigned ? '✅' : '⏰'}</h1>
+<h2>$title</h2>
+<p>$detail</p>
+<p style="font-size:13px;color:#94a3b8;margin-top:12px">$docType #$docId &bull; $companyName</p>
+<span class="badge ${alreadySigned ? 'signed' : 'expired'}">${alreadySigned ? 'Signed & Sealed' : 'Link Expired'}</span>
+</div></body></html>''';
   }
 }

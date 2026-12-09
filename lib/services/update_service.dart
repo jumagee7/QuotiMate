@@ -4,6 +4,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
 import 'package:open_file/open_file.dart';
@@ -284,50 +285,95 @@ class UpdateService {
 
     final client = http.Client();
     IOSink? sink;
+    var received = 0;
+    var total = release.apkBytes;
+    var lastNotif = -1;
     try {
-      final response = await client
-          .send(http.Request('GET', Uri.parse(url)))
-          .timeout(const Duration(seconds: 30));
-      if (response.statusCode != 200) {
-        throw HttpException('Download failed (HTTP ${response.statusCode})', uri: Uri.parse(url));
-      }
+      // A dropped or paused connection must not freeze the dialog forever, so
+      // each attempt has an idle timeout and resumes from the partial file with
+      // an HTTP Range request.
+      const maxAttempts = 4;
+      for (var attempt = 1; ; attempt++) {
+        try {
+          final request = http.Request('GET', Uri.parse(url));
+          if (received > 0) request.headers['Range'] = 'bytes=$received-';
 
-      final total = response.contentLength ?? release.apkBytes;
-      var received = 0;
-      var lastShown = -1;
-      var lastNotif = -1;
+          final response = await client
+              .send(request)
+              .timeout(const Duration(seconds: 30));
+          if (response.statusCode == 416 &&
+              release.apkBytes > 0 &&
+              received == release.apkBytes) {
+            // The partial file already holds the whole APK.
+            break;
+          }
+          final resuming = received > 0 && response.statusCode == 206;
+          if (response.statusCode != 200 && response.statusCode != 206) {
+            throw HttpException('Download failed (HTTP ${response.statusCode})', uri: Uri.parse(url));
+          }
 
-      sink = file.openWrite();
-      await for (final chunk in response.stream) {
-        if (cancelToken?.isCancelled ?? false) throw const UpdateCancelled();
-        sink.add(chunk);
-        received += chunk.length;
+          if (!resuming) received = 0;
+          final length = response.contentLength ?? 0;
+          total = length > 0
+              ? received + length
+              : (release.apkBytes > 0 ? release.apkBytes : 0);
 
-        final fraction = total > 0 ? (received / total).clamp(0.0, 1.0) : 0.0;
-        onBytes?.call(received, total);
-        onProgress?.call(fraction);
+          sink = file.openWrite(mode: resuming ? FileMode.append : FileMode.write);
+          var lastShown = -1;
 
-        final percent = (fraction * 100).round();
-        if (percent != lastShown) {
-          lastShown = percent;
-          // Update the system notification every 2% to keep it visibly moving.
-          // We await here intentionally — firing hundreds of unawaited show()
-          // calls floods the channel and Android drops most of them, making the
-          // bar look frozen. One awaited call per 2% is cheap and reliable.
-          if (percent != lastNotif && percent % 2 == 0) {
-            lastNotif = percent;
-            await notifications.showDownloadProgress(
-              id: _downloadNotifId,
-              filename: safeName,
-              progress: percent,
+          await for (final chunk in response.stream.timeout(const Duration(seconds: 45))) {
+            if (cancelToken?.isCancelled ?? false) throw const UpdateCancelled();
+            sink.add(chunk);
+            received += chunk.length;
+
+            final fraction = total > 0 ? (received / total).clamp(0.0, 1.0) : 0.0;
+            onBytes?.call(received, total);
+            onProgress?.call(fraction);
+
+            final percent = (fraction * 100).round();
+            if (percent != lastShown) {
+              lastShown = percent;
+              // Update the system notification every 2% to keep it visibly
+              // moving. Awaiting keeps the updates ordered, but the timeout
+              // stops a slow platform call from stalling the transfer itself.
+              if (percent != lastNotif && percent % 2 == 0) {
+                lastNotif = percent;
+                try {
+                  await notifications
+                      .showDownloadProgress(
+                        id: _downloadNotifId,
+                        filename: safeName,
+                        progress: percent,
+                      )
+                      .timeout(const Duration(seconds: 2));
+                } catch (_) {}
+              }
+            }
+          }
+
+          await sink.flush();
+          await sink.close();
+          sink = null;
+
+          final expected = release.apkBytes > 0 ? release.apkBytes : total;
+          if (expected > 0 && received != expected) {
+            throw HttpException(
+              'Connection dropped at $received of $expected bytes',
+              uri: Uri.parse(url),
             );
           }
+          break;
+        } catch (e) {
+          try {
+            await sink?.close();
+          } catch (_) {}
+          sink = null;
+          if (cancelToken?.isCancelled ?? false) throw const UpdateCancelled();
+          if (attempt >= maxAttempts) rethrow;
+          debugPrint('APK download interrupted (attempt $attempt) at $received bytes: $e');
+          await Future<void>.delayed(Duration(seconds: attempt));
         }
       }
-
-      await sink.flush();
-      await sink.close();
-      sink = null;
 
       unawaited(notifications.showDownloadComplete(
         id: _downloadNotifId,

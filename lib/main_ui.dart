@@ -11,6 +11,7 @@ import 'pages/clients_page.dart';
 import 'pages/products_page.dart';
 import 'pages/invoices_page.dart';
 import 'pages/projects_page.dart';
+import 'pages/workers_page.dart';
 import 'pages/settings_page.dart';
 import 'pages/schedule_page.dart';
 import 'pages/sign_in_page.dart';
@@ -340,6 +341,8 @@ class _QuotiMateShellState extends State<QuotiMateShell> with WidgetsBindingObse
                 const SizedBox(height: 8),
                 _navCard(icon: Icons.business_center_rounded, label: 'Projects', idx: 7, isDrawer: isDrawer),
                 const SizedBox(height: 8),
+                _navCard(icon: Icons.engineering_rounded, label: 'Workers', idx: 8, isDrawer: isDrawer),
+                const SizedBox(height: 8),
                 _navCard(icon: Icons.people, label: 'Clients', idx: 2, isDrawer: isDrawer),
                 const SizedBox(height: 8),
                 _navCard(icon: Icons.inventory_2, label: 'Items', idx: 3, isDrawer: isDrawer),
@@ -418,6 +421,7 @@ class _QuotiMateShellState extends State<QuotiMateShell> with WidgetsBindingObse
       case 5: return const SettingsPage(key: ValueKey('settings'));
       case 6: return const SchedulePage(key: ValueKey('schedule'));
       case 7: return const ProjectsPage(key: ValueKey('projects'));
+      case 8: return const WorkersPage(key: ValueKey('workers'));
       default: return const DashboardPage();
     }
   }
@@ -434,6 +438,7 @@ class _QuotiMateShellState extends State<QuotiMateShell> with WidgetsBindingObse
       case 5: return 'Application Settings';
       case 6: return 'Schedule & Tasks';
       case 7: return 'Projects & QuickBook';
+      case 8: return 'Workers Register';
       default: return '';
     }
   }
@@ -447,6 +452,8 @@ class _QuotiMateShellState extends State<QuotiMateShell> with WidgetsBindingObse
       case 4: return 'Track invoices and payments';
       case 5: return 'Configure your app preferences';
       case 6: return 'Tasks, events and appointments';
+      case 7: return 'Projects, budgets and site expenses';
+      case 8: return 'Attendance tracking, daily rates and wage payouts';
       default: return 'QuotiMate - Make Quotations Faster';
     }
   }
@@ -542,7 +549,7 @@ class _QuotiMateShellState extends State<QuotiMateShell> with WidgetsBindingObse
   }
 
   Widget _buildMoreNavItem() {
-    final moreSelected = [3, 4, 5, 6].contains(_selectedNav);
+    final moreSelected = [3, 4, 5, 6, 8].contains(_selectedNav);
     return Expanded(
       child: GestureDetector(
         onTap: () => _showMoreSheet(),
@@ -607,6 +614,8 @@ class _QuotiMateShellState extends State<QuotiMateShell> with WidgetsBindingObse
             ),
             const SizedBox(height: 16),
             _moreSheetItem(Icons.receipt_long_rounded, 'Invoices', 'Track invoices and payments', 4, const Color(0xFF34D399)),
+            const SizedBox(height: 8),
+            _moreSheetItem(Icons.engineering_rounded, 'Workers Register', 'Attendance, daily rates & wage payouts', 8, const Color(0xFF38BDF8)),
             const SizedBox(height: 8),
             _moreSheetItem(Icons.inventory_2_rounded, 'Products & Items', 'Manage your item catalog', 3, const Color(0xFFFFC107)),
             const SizedBox(height: 8),

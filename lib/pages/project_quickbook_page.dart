@@ -18,6 +18,7 @@ import '../services/review_server_service.dart';
 import '../services/cloud_sync_service.dart';
 import 'quote_editor_page.dart';
 import 'pdf_viewer_page.dart';
+import 'quote_sign_share_sheet.dart';
 import 'signature_page.dart';
 import '../widgets/money_text.dart';
 import '../widgets/scrollable_panel.dart';
@@ -4395,14 +4396,35 @@ class _ProjectQuickBookPageState extends State<ProjectQuickBookPage>
               icon: Icons.link, color: _blue,
               title: 'Send Review Link to Client',
               subtitle: 'Client opens in browser, reviews & signs — syncs back automatically',
-              onTap: () { Navigator.pop(context); _showQuoteReviewLinkDialog(context, quote, appState); },
+              onTap: () async {
+                Navigator.pop(context);
+                if (quote.isSigned) {
+                  final ok = await confirmReplaceSignatureIfSigned(
+                    context,
+                    quote,
+                    isResendLink: true,
+                  );
+                  if (!ok || !context.mounted) return;
+                  appState.reopenQuoteForResigning(quote.id);
+                } else {
+                  appState.refreshShareToken(quote.id);
+                }
+                if (!context.mounted) return;
+                _showQuoteReviewLinkDialog(context, quote, appState);
+              },
             ),
             _signSheetTile(
               icon: Icons.edit, color: _gold,
               title: 'Capture Signature Now',
               subtitle: 'Client signs directly on this screen',
-              onTap: () {
+              onTap: () async {
                 Navigator.pop(context);
+                final ok = await confirmReplaceSignatureIfSigned(
+                  context,
+                  quote,
+                  isResendLink: false,
+                );
+                if (!ok || !context.mounted) return;
                 Navigator.push(context, MaterialPageRoute(builder: (_) => SignaturePage(quote: quote)));
               },
             ),
@@ -4523,8 +4545,7 @@ class _ProjectQuickBookPageState extends State<ProjectQuickBookPage>
   }
 
   void _showQuoteReviewLinkDialog(BuildContext context, Quote quote, AppState appState) {
-    CloudSyncService().saveQuote(quote);
-    final url = ReviewServerService().getReviewUrl(type: 'quote', id: quote.id);
+    final url = ReviewServerService().getReviewUrl(type: 'quote', id: quote.id, token: quote.shareToken);
     _showReviewLinkDialog(context, title: 'Client Review Link — ${quote.id}', url: url,
       appState: appState, clientId: quote.clientId, clientName: quote.clientName,
       docLabel: 'Quotation ${quote.id}',
@@ -4532,6 +4553,7 @@ class _ProjectQuickBookPageState extends State<ProjectQuickBookPage>
   }
 
   void _showInvoiceReviewLinkDialog(BuildContext context, Invoice inv, AppState appState) {
+    appState.refreshInvoiceShareToken(inv.id);
     CloudSyncService().saveInvoice(inv);
     final url = ReviewServerService().getReviewUrl(type: 'invoice', id: inv.id);
     _showReviewLinkDialog(context, title: 'Client Review Link — ${inv.id}', url: url,

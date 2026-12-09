@@ -8,14 +8,50 @@ import '../models.dart';
 import 'quote_editor_page.dart';
 import 'project_quickbook_page.dart';
 
-class DashboardPage extends StatelessWidget {
+class DashboardPage extends StatefulWidget {
   final void Function(int idx, {bool openCreate})? onNavigate;
   const DashboardPage({super.key, this.onNavigate});
+
+  @override
+  State<DashboardPage> createState() => _DashboardPageState();
+}
+
+class _DashboardPageState extends State<DashboardPage> {
+  String _search = '';
 
   @override
   Widget build(BuildContext context) {
     final state = AppStateProvider.of(context);
     final isDesktop = MediaQuery.of(context).size.width >= 800;
+
+    // Filter quotes, projects, and pinned by the search query
+    final q = _search.toLowerCase();
+    final filteredQuotes = q.isEmpty
+        ? state.quotes.reversed.take(6).toList()
+        : state.quotes
+            .where((quote) =>
+                quote.id.toLowerCase().contains(q) ||
+                quote.clientName.toLowerCase().contains(q) ||
+                quote.status.label.toLowerCase().contains(q))
+            .take(12)
+            .toList();
+    final filteredPinned = q.isEmpty
+        ? state.pinnedQuotes
+        : state.pinnedQuotes
+            .where((quote) =>
+                quote.id.toLowerCase().contains(q) ||
+                quote.clientName.toLowerCase().contains(q))
+            .toList();
+    final filteredProjects = q.isEmpty
+        ? state.projects.take(6).toList()
+        : state.projects
+            .where((p) =>
+                p.name.toLowerCase().contains(q) ||
+                p.clientName.toLowerCase().contains(q) ||
+                p.numberLabel.toLowerCase().contains(q))
+            .take(6)
+            .toList();
+
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -27,14 +63,21 @@ class DashboardPage extends StatelessWidget {
             borderRadius: BorderRadius.circular(12),
             border: Border.all(color: const Color(0xFF2A3045), width: 1),
           ),
-          child: const TextField(
-            style: TextStyle(color: Colors.white),
+          child: TextField(
+            style: const TextStyle(color: Colors.white),
             decoration: InputDecoration(
-              hintText: 'Search quotations',
-              hintStyle: TextStyle(color: Color(0xFF8A92A6)),
-              icon: Icon(Icons.search, color: Color(0xFF8A92A6)),
+              hintText: 'Search quotations, clients, projects…',
+              hintStyle: const TextStyle(color: Color(0xFF8A92A6)),
+              icon: const Icon(Icons.search, color: Color(0xFF8A92A6)),
               border: InputBorder.none,
+              suffixIcon: _search.isNotEmpty
+                  ? IconButton(
+                      icon: const Icon(Icons.clear, color: Color(0xFF8A92A6), size: 18),
+                      onPressed: () => setState(() => _search = ''),
+                    )
+                  : null,
             ),
+            onChanged: (v) => setState(() => _search = v.trim()),
           ),
         ),
         const SizedBox(height: 16),
@@ -53,21 +96,21 @@ class DashboardPage extends StatelessWidget {
                   context,
                   'Projects & QuickBook',
                   actionLabel: state.projects.isNotEmpty ? 'View all (${state.projects.length})' : 'Explore Projects',
-                  onTap: () => onNavigate?.call(7),
+                  onTap: () => widget.onNavigate?.call(7),
                 ),
                 const SizedBox(height: 12),
                 _ProjectsDashboardSection(
-                  projects: state.projects.take(6).toList(),
+                  projects: filteredProjects,
                   state: state,
-                  onNavigate: onNavigate,
+                  onNavigate: widget.onNavigate,
                 ),
                 const SizedBox(height: 20),
 
-                if (state.pinnedQuotes.isNotEmpty) ...[
+                if (filteredPinned.isNotEmpty) ...[
                   _sectionHeader(context, 'Pinned Quotations',
-                      actionLabel: 'View all', onTap: () => onNavigate?.call(1)),
+                      actionLabel: 'View all', onTap: () => widget.onNavigate?.call(1)),
                   const SizedBox(height: 12),
-                  _PinnedList(quotes: state.pinnedQuotes),
+                  _PinnedList(quotes: filteredPinned),
                   const SizedBox(height: 24),
                 ],
                 isDesktop ? Row(
@@ -78,9 +121,9 @@ class DashboardPage extends StatelessWidget {
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
-                          _sectionTitle(context, 'Recent Quotations'),
+                          _sectionTitle(context, q.isEmpty ? 'Recent Quotations' : 'Search Results'),
                           const SizedBox(height: 10),
-                          _RecentQuotesGrid(quotes: state.quotes.reversed.take(6).toList()),
+                          _RecentQuotesGrid(quotes: filteredQuotes),
                         ],
                       ),
                     ),
@@ -104,9 +147,9 @@ class DashboardPage extends StatelessWidget {
                 ) : Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    _sectionTitle(context, 'Recent Quotations'),
+                    _sectionTitle(context, q.isEmpty ? 'Recent Quotations' : 'Search Results'),
                     const SizedBox(height: 10),
-                    _RecentQuotesGrid(quotes: state.quotes.reversed.take(6).toList()),
+                    _RecentQuotesGrid(quotes: filteredQuotes),
                     const SizedBox(height: 24),
                     _sectionTitle(context, 'Activity'),
                     const SizedBox(height: 10),
@@ -391,8 +434,22 @@ class _RecentQuotesGrid extends StatelessWidget {
                 ),
                 const SizedBox(height: 2),
                 Text(
-                  DateFormat('d MMM y').format(q.date),
-                  style: const TextStyle(color: Colors.white38, fontSize: 11),
+                  q.needsResign
+                      ? 'Updated · Re-sign'
+                      : (q.isSigned && q.updatedAt != null
+                          ? 'Updated & Signed'
+                          : (q.updatedAt != null
+                              ? 'Updated ${DateFormat('d MMM y').format(q.updatedAt!)}'
+                              : DateFormat('d MMM y').format(q.date))),
+                  style: TextStyle(
+                    color: q.needsResign
+                        ? Colors.orangeAccent
+                        : (q.isSigned && q.updatedAt != null
+                            ? const Color(0xFF10B981)
+                            : (q.updatedAt != null ? const Color(0xFF38BDF8) : Colors.white38)),
+                    fontSize: 11,
+                    fontWeight: (q.updatedAt != null || q.needsResign) ? FontWeight.w600 : FontWeight.normal,
+                  ),
                 ),
               ],
             ),

@@ -48,6 +48,24 @@ class _QuoteEditorPageState extends State<QuoteEditorPage> {
   Map<String, dynamic> _autocompleteItems = {};
   final Set<String> _collapsedCategories = {};
   bool _isScanning = false;
+  String? _initialFingerprint;
+
+  static String _fingerprint({
+    required String clientId,
+    required String clientName,
+    required String notes,
+    required String labourInput,
+    required double vatPercent,
+    required List<QuoteCategory> categories,
+  }) =>
+      jsonEncode({
+        'clientId': clientId,
+        'clientName': clientName,
+        'notes': notes,
+        'labourInput': labourInput,
+        'vatPercent': vatPercent,
+        'categories': categories.map((c) => c.toJson()).toList(),
+      });
 
   static const _bg      = Color(0xFF0F162C);
   static const _surface = Color(0xFF161B26);
@@ -85,6 +103,14 @@ class _QuoteEditorPageState extends State<QuoteEditorPage> {
       final existingClient = widget.appState.clients
           .where((c) => c.id == q.clientId).firstOrNull;
       if (existingClient != null) _clientNameCtrl.text = existingClient.name;
+      _initialFingerprint = _fingerprint(
+        clientId: q.clientId,
+        clientName: q.clientName,
+        notes: q.notes,
+        labourInput: q.labourInput,
+        vatPercent: q.vatPercent,
+        categories: q.categories,
+      );
     } else if (widget.appState.clients.isNotEmpty) {
       final first = widget.appState.clients.first;
       _clientId = first.id;
@@ -140,8 +166,54 @@ class _QuoteEditorPageState extends State<QuoteEditorPage> {
           icon: const Icon(Icons.arrow_back, color: Colors.white),
           onPressed: () => Navigator.pop(context),
         ),
-        title: Text(isEdit ? 'Edit Quote' : 'New Quote',
-          style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 17)),
+        title: Row(
+          children: [
+            Flexible(
+              child: Text(
+                isEdit ? 'Edit Quote' : 'New Quote',
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 17),
+              ),
+            ),
+            if (isEdit && widget.quote!.needsResign) ...[
+              const SizedBox(width: 8),
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+                decoration: BoxDecoration(
+                  color: Colors.orange.withValues(alpha: 0.2),
+                  borderRadius: BorderRadius.circular(6),
+                  border: Border.all(color: Colors.orangeAccent),
+                ),
+                child: const Text('Updated · Re-sign',
+                    style: TextStyle(color: Colors.orangeAccent, fontSize: 10, fontWeight: FontWeight.bold)),
+              ),
+            ] else if (isEdit && widget.quote!.isSigned && widget.quote!.updatedAt != null) ...[
+              const SizedBox(width: 8),
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+                decoration: BoxDecoration(
+                  color: const Color(0xFF10B981).withValues(alpha: 0.18),
+                  borderRadius: BorderRadius.circular(6),
+                  border: Border.all(color: const Color(0xFF10B981)),
+                ),
+                child: const Text('Updated & Signed',
+                    style: TextStyle(color: Color(0xFF10B981), fontSize: 10, fontWeight: FontWeight.bold)),
+              ),
+            ] else if (isEdit && widget.quote!.updatedAt != null) ...[
+              const SizedBox(width: 8),
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+                decoration: BoxDecoration(
+                  color: const Color(0xFF38BDF8).withValues(alpha: 0.16),
+                  borderRadius: BorderRadius.circular(6),
+                  border: Border.all(color: const Color(0xFF38BDF8).withValues(alpha: 0.6)),
+                ),
+                child: const Text('Updated',
+                    style: TextStyle(color: Color(0xFF38BDF8), fontSize: 10, fontWeight: FontWeight.bold)),
+              ),
+            ],
+          ],
+        ),
         actions: [
           if (isEdit)
             IconButton(
@@ -1904,10 +1976,25 @@ class _QuoteEditorPageState extends State<QuoteEditorPage> {
 
     if (widget.quote != null) {
       final q = widget.quote!;
+      final nextVat = widget.appState.defaultVatPercent;
+      final newFp = _fingerprint(
+        clientId: client.id,
+        clientName: client.name,
+        notes: _notes,
+        labourInput: _labourInput,
+        vatPercent: nextVat,
+        categories: _categories,
+      );
+      final contentChanged = _initialFingerprint == null || newFp != _initialFingerprint;
       q.clientId = client.id; q.clientName = client.name;
       q.status = _status; q.notes = _notes;
       q.labourInput = _labourInput; q.categories = _categories;
-      q.vatPercent = widget.appState.defaultVatPercent;
+      q.vatPercent = nextVat;
+      if (contentChanged) {
+        q.updatedAt = DateTime.now();
+        if (q.isSigned) q.needsResign = true;
+        _initialFingerprint = newFp;
+      }
       widget.appState.updateQuote(q);
     } else {
       // Quotation numbers are issued by the cloud counter so they stay unique
@@ -2097,13 +2184,30 @@ class _QuoteEditorPageState extends State<QuoteEditorPage> {
             (typedName.isNotEmpty &&
                 c.name.toLowerCase() == typedName.toLowerCase()))
         .firstOrNull;
-    quote.clientId = client?.id ?? _clientId ?? quote.clientId;
-    quote.clientName = typedName.isNotEmpty ? typedName : quote.clientName;
+    final nextClientId = client?.id ?? _clientId ?? quote.clientId;
+    final nextClientName = typedName.isNotEmpty ? typedName : quote.clientName;
+    final nextVat = widget.appState.defaultVatPercent;
+    final newFp = _fingerprint(
+      clientId: nextClientId,
+      clientName: nextClientName,
+      notes: _notes,
+      labourInput: _labourInput,
+      vatPercent: nextVat,
+      categories: _categories,
+    );
+    final contentChanged = _initialFingerprint != null && newFp != _initialFingerprint;
+    quote.clientId = nextClientId;
+    quote.clientName = nextClientName;
     quote.status = _status;
     quote.notes = _notes;
     quote.labourInput = _labourInput;
     quote.categories = _categories;
-    quote.vatPercent = widget.appState.defaultVatPercent;
+    quote.vatPercent = nextVat;
+    if (contentChanged) {
+      quote.updatedAt = DateTime.now();
+      if (quote.isSigned) quote.needsResign = true;
+      _initialFingerprint = newFp;
+    }
     widget.appState.updateQuote(quote);
     showQuoteSignShareSheet(context, quote, widget.appState);
   }

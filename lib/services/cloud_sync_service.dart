@@ -33,6 +33,7 @@ class CloudSyncService extends ChangeNotifier {
   StreamSubscription? _eventsSub;
   StreamSubscription? _projectsSub;
   StreamSubscription? _settingsSub;
+  StreamSubscription? _workersSub;
 
   /// Docs received from each collection since the listeners started, and the
   /// last read error per collection. Firestore rules are evaluated per
@@ -86,6 +87,8 @@ class CloudSyncService extends ChangeNotifier {
       _firebaseAvailable ? FirebaseFirestore.instance.collection('quotimate_events') : null;
   CollectionReference? get _projectsCol =>
       _firebaseAvailable ? FirebaseFirestore.instance.collection('quotimate_projects') : null;
+  CollectionReference? get _workersCol =>
+      _firebaseAvailable ? FirebaseFirestore.instance.collection('quotimate_workers') : null;
   DocumentReference? get _settingsDoc =>
       _firebaseAvailable ? FirebaseFirestore.instance.collection('quotimate_settings').doc('global') : null;
 
@@ -122,6 +125,7 @@ class CloudSyncService extends ChangeNotifier {
     required Function(List<AppEvent>) onEventsUpdated,
     required Function(List<Project>) onProjectsUpdated,
     required Function(Map<String, dynamic>) onSettingsUpdated,
+    Function(List<Worker>)? onWorkersUpdated,
     void Function(String collection, String error)? onSyncError,
   }) {
     if (!_firebaseAvailable) return;
@@ -230,6 +234,20 @@ class CloudSyncService extends ChangeNotifier {
         onSettingsUpdated(data);
       }
     }, onError: (e) => _recordError('settings', e, onSyncError: onSyncError));
+
+    // Listen to Workers
+    if (onWorkersUpdated != null) {
+      _workersSub?.cancel();
+      _workersSub = _workersCol?.snapshots().listen((snap) {
+        final workers = snap.docs.map((d) {
+          final data = d.data() as Map<String, dynamic>;
+          data['id'] = d.id;
+          return Worker.fromJson(data);
+        }).toList();
+        _recordCount('workers', workers.length);
+        onWorkersUpdated(workers);
+      }, onError: (e) => _recordError('workers', e, onSyncError: onSyncError));
+    }
   }
 
   // ── Sync Operations ────────────────────────────────────────────────────────
@@ -241,6 +259,32 @@ class CloudSyncService extends ChangeNotifier {
       _setStatus(SyncStatus.synced, 'Cloud Synced');
     } catch (e) {
       debugPrint('Save Quote error: $e');
+      _setStatus(SyncStatus.error, 'Sync Error');
+    }
+  }
+
+  /// Writes the updated quote AND explicitly deletes stale signature fields in
+  /// Firestore so reopening a quote for re-signing never pulls back the old
+  /// signature on the next snapshot or sync check.
+  Future<void> clearQuoteSignatureInCloud(Quote quote) async {
+    if (!_firebaseAvailable) return;
+    try {
+      _setStatus(SyncStatus.syncing, 'Reopening Quote...');
+      final payload = <String, dynamic>{
+        ...quote.toJson(),
+        'signatureData': FieldValue.delete(),
+        'signatureHash': FieldValue.delete(),
+        'signedAt': FieldValue.delete(),
+        'signerName': FieldValue.delete(),
+        'signerPhone': FieldValue.delete(),
+        'signerDevice': FieldValue.delete(),
+        'signerAppVersion': FieldValue.delete(),
+        'signerLocation': FieldValue.delete(),
+      };
+      await _quotesCol?.doc(quote.id).set(payload, SetOptions(merge: true));
+      _setStatus(SyncStatus.synced, 'Cloud Synced');
+    } catch (e) {
+      debugPrint('Clear Quote Signature error: $e');
       _setStatus(SyncStatus.error, 'Sync Error');
     }
   }
@@ -453,6 +497,24 @@ class CloudSyncService extends ChangeNotifier {
     }
   }
 
+  Future<void> saveWorker(Worker worker) async {
+    if (!_firebaseAvailable) return;
+    try {
+      await _workersCol?.doc(worker.id).set(worker.toJson(), SetOptions(merge: true));
+    } catch (e) {
+      debugPrint('Save Worker error: $e');
+    }
+  }
+
+  Future<void> deleteWorker(String workerId) async {
+    if (!_firebaseAvailable) return;
+    try {
+      await _workersCol?.doc(workerId).delete();
+    } catch (e) {
+      debugPrint('Delete Worker error: $e');
+    }
+  }
+
   Future<void> saveProject(Project project) async {
     if (!_firebaseAvailable) return;
     try {
@@ -480,6 +542,7 @@ class CloudSyncService extends ChangeNotifier {
     _eventsSub?.cancel();
     _projectsSub?.cancel();
     _settingsSub?.cancel();
+    _workersSub?.cancel();
     _collectionCounts.clear();
     _collectionErrors.clear();
     notifyListeners();

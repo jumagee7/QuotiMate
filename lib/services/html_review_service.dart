@@ -1,5 +1,6 @@
 // services/html_review_service.dart — Generate a standalone HTML client review page
 
+import "dart:convert";
 import "package:intl/intl.dart";
 import "../models.dart";
 import "../app_state.dart";
@@ -36,6 +37,17 @@ class HtmlReviewService {
       companyPhone: state.companyPhone,
       notes: quote.notes,
       serverUrl: serverUrl,
+      signatureData: quote.signatureData,
+      signedAt: quote.signedAt,
+      signerName: quote.signerName,
+      signerPhone: quote.signerPhone,
+      signerDevice: quote.signerDevice,
+      signerAppVersion: quote.signerAppVersion,
+      signerLocation: quote.signerLocation,
+      signatureHash: quote.signatureHash,
+      updatedAt: quote.updatedAt,
+      needsResign: quote.needsResign,
+      shareToken: quote.shareToken,
     );
   }
 
@@ -61,6 +73,17 @@ class HtmlReviewService {
       companyPhone: state.companyPhone,
       notes: invoice.notes,
       serverUrl: serverUrl,
+      signatureData: invoice.signatureData,
+      signedAt: invoice.signedAt,
+      signerName: invoice.signerName,
+      signerPhone: invoice.signerPhone,
+      signerDevice: invoice.signerDevice,
+      signerAppVersion: invoice.signerAppVersion,
+      signerLocation: invoice.signerLocation,
+      signatureHash: invoice.signatureHash,
+      updatedAt: invoice.updatedAt,
+      needsResign: invoice.needsResign,
+      shareToken: invoice.shareToken,
     );
   }
 
@@ -137,6 +160,12 @@ class HtmlReviewService {
       .replaceAll(">", "&gt;")
       .replaceAll("\"", "&quot;");
 
+  static String _sigImageSrc(String raw) {
+    final trimmed = raw.trim();
+    if (trimmed.startsWith("data:image/")) return trimmed;
+    return "data:image/png;base64,$trimmed";
+  }
+
   static String _buildHtml({
     required String docType,
     required String docId,
@@ -152,10 +181,129 @@ class HtmlReviewService {
     required String companyPhone,
     required String notes,
     String? serverUrl,
+    String? signatureData,
+    DateTime? signedAt,
+    String? signerName,
+    String? signerPhone,
+    String? signerDevice,
+    String? signerAppVersion,
+    String? signerLocation,
+    String? signatureHash,
+    DateTime? updatedAt,
+    bool needsResign = false,
+    String? shareToken,
   }) {
     final configuredServerUrl = serverUrl ?? "";
     final firebaseApiKey = AppEnv.firebaseApiKey;
     final firebaseProjectId = AppEnv.firebaseProjectId;
+    final isAlreadySigned = signatureData != null && signatureData.trim().isNotEmpty;
+    final effectiveHash = isAlreadySigned
+        ? (signatureHash != null && signatureHash.isNotEmpty
+            ? signatureHash
+            : AppState.computeSignatureHash(signatureData))
+        : "";
+    final signedWhenText = signedAt != null
+        ? DateFormat("dd MMM yyyy, HH:mm").format(signedAt.toLocal())
+        : "Recorded";
+    final existingPayloadJson = isAlreadySigned
+        ? jsonEncode({
+            "docId": docId,
+            "docType": docType,
+            "signedAt": (signedAt ?? DateTime.now()).toIso8601String(),
+            "signatureData": signatureData.startsWith("data:")
+                ? signatureData.substring(signatureData.indexOf(",") + 1)
+                : signatureData,
+            "signatureHash": effectiveHash,
+            "signerName": (signerName != null && signerName.isNotEmpty) ? signerName : clientName,
+            "signerPhone": signerPhone ?? "",
+            "signerDevice": signerDevice ?? "",
+            "signerAppVersion": signerAppVersion ?? "",
+            "signerLocation": signerLocation ?? "",
+          })
+        : "null";
+    final existingDataUrlJson = isAlreadySigned ? jsonEncode(_sigImageSrc(signatureData)) : "null";
+    final shareTokenJson = jsonEncode(shareToken ?? "");
+    final updatedMetaHtml = updatedAt != null
+        ? "<span>Updated: ${_dateFmt.format(updatedAt.toLocal())}</span>"
+        : "";
+    final updatedBannerHtml = (!isAlreadySigned && needsResign)
+        ? "<div class='update-banner'><strong>🔄 Updated $docType — Re-approval Requested</strong><p>This $docType was updated${updatedAt != null ? ' on ${_dateFmt.format(updatedAt.toLocal())}' : ''}. Please review the updated details below and sign to confirm.</p></div>"
+        : "";
+
+    final String signatureSectionHtml;
+    if (isAlreadySigned) {
+      final displaySigner = _esc((signerName != null && signerName.isNotEmpty) ? signerName : clientName);
+      final phoneHtml = (signerPhone != null && signerPhone.isNotEmpty)
+          ? "<div><span>WhatsApp</span><strong>${_esc(signerPhone)}</strong></div>"
+          : "";
+      final deviceHtml = (signerDevice != null && signerDevice.isNotEmpty)
+          ? "<div><span>Device</span><strong>${_esc(signerDevice)}</strong></div>"
+          : "";
+      final locationHtml = (signerLocation != null && signerLocation.isNotEmpty)
+          ? "<div><span>Location</span><strong>${_esc(signerLocation)}</strong></div>"
+          : "";
+      final hashPreview = effectiveHash.length > 16
+          ? "${effectiveHash.substring(0, 16)}…"
+          : effectiveHash;
+      signatureSectionHtml = """
+    <div class="sig-section">
+      <h2>✅ Digital Acceptance & Signature</h2>
+      <p>This $docType has already been digitally signed and sealed. No further signatures are accepted.</p>
+      <div class="signed-card">
+        <div class="signed-banner">
+          <span class="signed-pill">${updatedAt != null ? '✓ Updated & Signed' : '✓ Signed & Sealed'}</span>
+          <span class="signed-date">Signed on ${_esc(signedWhenText)}</span>
+        </div>
+        <div class="existing-sig-wrap">
+          <img id="existing-sig-img" src="${_sigImageSrc(signatureData)}" alt="Client Signature">
+        </div>
+        <div class="signed-meta-grid">
+          <div><span>Signed by</span><strong>$displaySigner</strong></div>
+          <div><span>Signed on</span><strong>${_esc(signedWhenText)}</strong></div>
+          $phoneHtml
+          $deviceHtml
+          $locationHtml
+          <div><span>SHA-256 Digest</span><strong style="font-family:monospace">${_esc(hashPreview)}</strong></div>
+        </div>
+        <div class="success-btns">
+          <button id="download-btn" onclick="downloadSigned()">⬇ Download Signed Certificate</button>
+          <button id="copy-code-btn" onclick="copySigCode()">📋 Copy Verification Code</button>
+        </div>
+        <div id="copy-feedback" style="margin-top:8px;font-size:12px;color:#15803d;display:none;">✓ Verification code copied to clipboard!</div>
+      </div>
+    </div>""";
+    } else {
+      signatureSectionHtml = """
+    <div class="sig-section">
+      <h2>✍️ Digital Acceptance & Signature</h2>
+      <p>Please review the above $docType. If everything is satisfactory, confirm who is signing, sign inside the box below and click <strong>Approve & Sign Document</strong>.</p>
+      $updatedBannerHtml
+      <div class="signer-grid">
+        <label>Full name of signer
+          <input id="signer-name" type="text" autocomplete="name" placeholder="Who is approving this?" value="${_esc(clientName)}">
+        </label>
+        <label>WhatsApp number
+          <input id="signer-phone" type="tel" autocomplete="tel" placeholder="+2547..." value="${_esc(clientPhone)}">
+        </label>
+      </div>
+      <p class="signer-hint">We also record the signing device and time so this acceptance is verifiable later.</p>
+      <canvas id="sig-canvas" width="520" height="160"></canvas>
+      <div class="sig-actions">
+        <button id="clear-btn" onclick="clearSig()">Clear Signature</button>
+        <button id="approve-btn" disabled onclick="approveSig()">Approve & Sign Document</button>
+      </div>
+      <div class="success-box" id="success-box">
+        <h3>✅ Document Approved & Signed!</h3>
+        <p>Thank you, <strong id="success-signer">$clientName</strong>. Your signature has been recorded.</p>
+        <div class="sync-feedback" id="sync-feedback">Connecting to QuotiMate...</div>
+        <div class="success-btns">
+          <button id="download-btn" onclick="downloadSigned()">⬇ Download Signed Certificate</button>
+          <button id="copy-code-btn" onclick="copySigCode()">📋 Copy Verification Code</button>
+        </div>
+        <div id="copy-feedback" style="margin-top:8px;font-size:12px;color:#15803d;display:none;">✓ Verification code copied to clipboard!</div>
+      </div>
+    </div>""";
+    }
 
     return """<!DOCTYPE html>
 <html lang="en">
@@ -209,6 +357,19 @@ class HtmlReviewService {
   .success-btns { display: flex; gap: 12px; justify-content: center; flex-wrap: wrap; margin-top: 16px; }
   #download-btn { background: #1E2733; color: #E7C67B; }
   #copy-code-btn { background: #334155; color: #f8fafc; }
+  .signed-card { background: #f0fdf4; border: 2px solid #22c55e; border-radius: 12px; padding: 20px; }
+  .signed-banner { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; margin-bottom: 14px; }
+  .signed-pill { background: #15803d; color: #fff; font-size: 12px; font-weight: 700; padding: 4px 12px; border-radius: 20px; }
+  .signed-date { font-size: 12px; color: #166534; font-weight: 600; }
+  .existing-sig-wrap { background: #fff; border: 1px solid #cbd5e1; border-radius: 10px; padding: 12px; text-align: center; margin-bottom: 16px; }
+  .existing-sig-wrap img { max-width: 100%; max-height: 160px; height: auto; display: inline-block; }
+  .signed-meta-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 10px; margin-bottom: 8px; text-align: left; }
+  .signed-meta-grid div { background: #fff; border: 1px solid #dcfce7; border-radius: 8px; padding: 8px 12px; }
+  .signed-meta-grid span { display: block; font-size: 10px; text-transform: uppercase; letter-spacing: 0.7px; color: #64748b; }
+  .signed-meta-grid strong { display: block; font-size: 13px; color: #0f172a; margin-top: 2px; word-break: break-word; }
+  .update-banner { background: #fffbeb; border: 1.5px solid #f59e0b; border-radius: 10px; padding: 12px 16px; margin-bottom: 16px; color: #92400e; }
+  .update-banner strong { display: block; font-size: 13px; margin-bottom: 4px; }
+  .update-banner p { margin: 0; font-size: 12.5px; color: #78350f; }
   .footer { text-align: center; padding: 24px; font-size: 12px; color: #64748b; background: #f8fafc; border-top: 1px solid #e2e8f0; }
 </style>
 </head>
@@ -220,6 +381,7 @@ class HtmlReviewService {
       <span><strong>$docType</strong> #$docId</span>
       <span>Date: $date</span>
       <span>$expiryOrDue</span>
+      $updatedMetaHtml
       <span class="status-badge" id="doc-status-badge">$status</span>
     </div>
   </div>
@@ -239,34 +401,7 @@ class HtmlReviewService {
     ${notes.isNotEmpty ? "<div class=\'notes\'><strong>Notes:</strong> ${_esc(notes)}</div>" : ""}
     
     <!-- Signature Section -->
-    <div class="sig-section">
-      <h2>✍️ Digital Acceptance & Signature</h2>
-      <p>Please review the above $docType. If everything is satisfactory, confirm who is signing, sign inside the box below and click <strong>Approve & Sign Document</strong>.</p>
-      <div class="signer-grid">
-        <label>Full name of signer
-          <input id="signer-name" type="text" autocomplete="name" placeholder="Who is approving this?" value="${_esc(clientName)}">
-        </label>
-        <label>WhatsApp number
-          <input id="signer-phone" type="tel" autocomplete="tel" placeholder="+2547..." value="${_esc(clientPhone)}">
-        </label>
-      </div>
-      <p class="signer-hint">We also record the signing device and time so this acceptance is verifiable later.</p>
-      <canvas id="sig-canvas" width="520" height="160"></canvas>
-      <div class="sig-actions">
-        <button id="clear-btn" onclick="clearSig()">Clear Signature</button>
-        <button id="approve-btn" disabled onclick="approveSig()">Approve & Sign Document</button>
-      </div>
-      <div class="success-box" id="success-box">
-        <h3>✅ Document Approved & Signed!</h3>
-        <p>Thank you, <strong id="success-signer">$clientName</strong>. Your signature has been recorded.</p>
-        <div class="sync-feedback" id="sync-feedback">Connecting to QuotiMate...</div>
-        <div class="success-btns">
-          <button id="download-btn" onclick="downloadSigned()">⬇ Download Signed Certificate</button>
-          <button id="copy-code-btn" onclick="copySigCode()">📋 Copy Verification Code</button>
-        </div>
-        <div id="copy-feedback" style="margin-top:8px;font-size:12px;color:#15803d;display:none;">✓ Verification code copied to clipboard!</div>
-      </div>
-    </div>
+    $signatureSectionHtml
   </div>
   <div class="footer">$companyName &bull; $companyEmail &bull; $companyPhone &bull; Powered by QuotiMate</div>
 </div>
@@ -277,14 +412,15 @@ const docType = "$docType";
 const clientName = "$clientName";
 const companyName = "$companyName";
 const configuredServer = "$configuredServerUrl";
+const shareToken = $shareTokenJson;
 const isQuote = docType.toLowerCase() === "quotation";
 
 const canvas = document.getElementById("sig-canvas");
-const ctx = canvas.getContext("2d");
+const ctx = canvas ? canvas.getContext("2d") : null;
 let drawing = false, hasSig = false;
 let lastX = 0, lastY = 0;
-let signedDataUrl = null;
-let lastSignaturePayload = null;
+let signedDataUrl = $existingDataUrlJson;
+let lastSignaturePayload = $existingPayloadJson;
 
 function getPos(e) {
   const r = canvas.getBoundingClientRect();
@@ -296,35 +432,38 @@ function getPos(e) {
   return { x: (e.clientX - r.left) * scaleX, y: (e.clientY - r.top) * scaleY };
 }
 
-canvas.addEventListener("mousedown", e => { drawing = true; const p = getPos(e); lastX = p.x; lastY = p.y; });
-canvas.addEventListener("mousemove", e => {
-  if (!drawing) return;
-  const p = getPos(e);
-  ctx.beginPath(); ctx.moveTo(lastX, lastY); ctx.lineTo(p.x, p.y);
-  ctx.strokeStyle = "#0f172a"; ctx.lineWidth = 2.5; ctx.lineCap = "round"; ctx.stroke();
-  lastX = p.x; lastY = p.y; hasSig = true;
-  refreshApproveBtn();
-});
-canvas.addEventListener("mouseup", () => drawing = false);
-canvas.addEventListener("mouseleave", () => drawing = false);
+if (canvas && ctx) {
+  canvas.addEventListener("mousedown", e => { drawing = true; const p = getPos(e); lastX = p.x; lastY = p.y; });
+  canvas.addEventListener("mousemove", e => {
+    if (!drawing) return;
+    const p = getPos(e);
+    ctx.beginPath(); ctx.moveTo(lastX, lastY); ctx.lineTo(p.x, p.y);
+    ctx.strokeStyle = "#0f172a"; ctx.lineWidth = 2.5; ctx.lineCap = "round"; ctx.stroke();
+    lastX = p.x; lastY = p.y; hasSig = true;
+    refreshApproveBtn();
+  });
+  canvas.addEventListener("mouseup", () => drawing = false);
+  canvas.addEventListener("mouseleave", () => drawing = false);
 
-canvas.addEventListener("touchstart", e => {
-  e.preventDefault(); drawing = true; const p = getPos(e); lastX = p.x; lastY = p.y;
-}, { passive: false });
+  canvas.addEventListener("touchstart", e => {
+    e.preventDefault(); drawing = true; const p = getPos(e); lastX = p.x; lastY = p.y;
+  }, { passive: false });
 
-canvas.addEventListener("touchmove", e => {
-  e.preventDefault();
-  if (!drawing) return;
-  const p = getPos(e);
-  ctx.beginPath(); ctx.moveTo(lastX, lastY); ctx.lineTo(p.x, p.y);
-  ctx.strokeStyle = "#0f172a"; ctx.lineWidth = 2.5; ctx.lineCap = "round"; ctx.stroke();
-  lastX = p.x; lastY = p.y; hasSig = true;
-  refreshApproveBtn();
-}, { passive: false });
+  canvas.addEventListener("touchmove", e => {
+    e.preventDefault();
+    if (!drawing) return;
+    const p = getPos(e);
+    ctx.beginPath(); ctx.moveTo(lastX, lastY); ctx.lineTo(p.x, p.y);
+    ctx.strokeStyle = "#0f172a"; ctx.lineWidth = 2.5; ctx.lineCap = "round"; ctx.stroke();
+    lastX = p.x; lastY = p.y; hasSig = true;
+    refreshApproveBtn();
+  }, { passive: false });
 
-canvas.addEventListener("touchend", () => drawing = false);
+  canvas.addEventListener("touchend", () => drawing = false);
+}
 
 function clearSig() {
+  if (!ctx || !canvas) return;
   ctx.clearRect(0, 0, canvas.width, canvas.height);
   hasSig = false;
   refreshApproveBtn();
@@ -333,6 +472,7 @@ function clearSig() {
 
 function refreshApproveBtn() {
   const btn = document.getElementById("approve-btn");
+  if (!btn) return;
   btn.disabled = !(hasSig && signerNameValue().length >= 2);
 }
 
@@ -346,8 +486,10 @@ function signerPhoneValue() {
   return el ? (el.value || "").trim() : "";
 }
 
-document.getElementById("signer-name").addEventListener("input", refreshApproveBtn);
-document.getElementById("signer-phone").addEventListener("input", refreshApproveBtn);
+const signerNameEl = document.getElementById("signer-name");
+if (signerNameEl) signerNameEl.addEventListener("input", refreshApproveBtn);
+const signerPhoneEl = document.getElementById("signer-phone");
+if (signerPhoneEl) signerPhoneEl.addEventListener("input", refreshApproveBtn);
 
 // The page is served by the app itself, so its own origin is the most reliable
 // callback address; the IP baked into the link is only a fallback.
@@ -407,6 +549,56 @@ function locate(evidence) {
   });
 }
 
+// Synchronous SHA-256 over decoded base64 PNG bytes — works in insecure HTTP LAN contexts
+// where WebCrypto's crypto.subtle is unavailable, and matches Dart's sha256.convert(base64Decode(...)).
+function sha256Base64Bytes(b64) {
+  const bin = atob(b64);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  const K = [
+    0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
+    0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
+    0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
+    0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
+    0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,
+    0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
+    0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
+    0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2
+  ];
+  let h0=0x6a09e667,h1=0xbb67ae85,h2=0x3c6ef372,h3=0xa54ff53a,h4=0x510e527f,h5=0x9b05688c,h6=0x1f83d9ab,h7=0x5be0cd19;
+  const bitLen = bytes.length * 8;
+  const paddedLen = Math.ceil((bytes.length + 9) / 64) * 64;
+  const msg = new Uint8Array(paddedLen);
+  msg.set(bytes);
+  msg[bytes.length] = 0x80;
+  const view = new DataView(msg.buffer);
+  view.setUint32(paddedLen - 8, Math.floor(bitLen / 0x100000000), false);
+  view.setUint32(paddedLen - 4, bitLen >>> 0, false);
+  const w = new Int32Array(64);
+  const rotr = (x, n) => (x >>> n) | (x << (32 - n));
+  for (let i = 0; i < paddedLen; i += 64) {
+    for (let j = 0; j < 16; j++) w[j] = view.getInt32(i + j * 4, false);
+    for (let j = 16; j < 64; j++) {
+      const s0 = rotr(w[j-15], 7) ^ rotr(w[j-15], 18) ^ (w[j-15] >>> 3);
+      const s1 = rotr(w[j-2], 17) ^ rotr(w[j-2], 19) ^ (w[j-2] >>> 10);
+      w[j] = (w[j-16] + s0 + w[j-7] + s1) | 0;
+    }
+    let a=h0,b=h1,c=h2,d=h3,e=h4,f=h5,g=h6,h=h7;
+    for (let j = 0; j < 64; j++) {
+      const S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+      const ch = (e & f) ^ ((~e) & g);
+      const t1 = (h + S1 + ch + K[j] + w[j]) | 0;
+      const S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+      const maj = (a & b) ^ (a & c) ^ (b & c);
+      const t2 = (S0 + maj) | 0;
+      h=g; g=f; f=e; e=(d+t1)|0; d=c; c=b; b=a; a=(t1+t2)|0;
+    }
+    h0=(h0+a)|0; h1=(h1+b)|0; h2=(h2+c)|0; h3=(h3+d)|0;
+    h4=(h4+e)|0; h5=(h5+f)|0; h6=(h6+g)|0; h7=(h7+h)|0;
+  }
+  return [h0,h1,h2,h3,h4,h5,h6,h7].map(v => (v >>> 0).toString(16).padStart(8, "0")).join("");
+}
+
 async function approveSig() {
   const approveBtn = document.getElementById("approve-btn");
   if (!hasSig || signerNameValue().length < 2) {
@@ -418,6 +610,7 @@ async function approveSig() {
 
   signedDataUrl = canvas.toDataURL("image/png");
   const base64Data = signedDataUrl.replace(/^data:image\\/png;base64,/, "");
+  const sigHash = sha256Base64Bytes(base64Data);
   const nowIso = new Date().toISOString();
 
   const evidence = collectEvidence();
@@ -433,7 +626,7 @@ async function approveSig() {
   } else try {
     const colName = isQuote ? "quotimate_quotes" : "quotimate_invoices";
     const apiKey = "$firebaseApiKey";
-    const fields = ["signatureData","signedAt","status","signerName","signerPhone","signerDevice","signerAppVersion","signerLocation"];
+    const fields = ["signatureData","signedAt","status","signerName","signerPhone","signerDevice","signerAppVersion","signerLocation","signatureHash","shareTokenExpiry","needsResign"];
     const mask = fields.map(f => "updateMask.fieldPaths=" + f).join("&");
     const firestoreUrl = "https://firestore.googleapis.com/v1/projects/$firebaseProjectId/databases/(default)/documents/" + colName + "/" + encodeURIComponent(docId) + "?" + mask + "&key=" + apiKey;
 
@@ -445,7 +638,10 @@ async function approveSig() {
       signerPhone: { stringValue: evidence.signerPhone },
       signerDevice: { stringValue: evidence.signerDevice },
       signerAppVersion: { stringValue: evidence.signerAppVersion },
-      signerLocation: { stringValue: evidence.signerLocation }
+      signerLocation: { stringValue: evidence.signerLocation },
+      signatureHash: { stringValue: sigHash },
+      shareTokenExpiry: { stringValue: nowIso },
+      needsResign: { booleanValue: false }
     }};
 
     const res = await fetchWithTimeout(firestoreUrl, {
@@ -471,7 +667,9 @@ async function approveSig() {
       body: JSON.stringify(Object.assign({
         docId: docId,
         docType: docType,
+        shareToken: shareToken,
         signatureData: base64Data,
+        signatureHash: sigHash,
         signedAt: nowIso
       }, evidence))
     }, 6000);
@@ -511,7 +709,8 @@ async function approveSig() {
     docId: docId,
     docType: docType,
     signedAt: nowIso,
-    signatureData: base64Data
+    signatureData: base64Data,
+    signatureHash: sigHash
   }, evidence);
 }
 
@@ -545,6 +744,7 @@ function downloadSigned() {
     <p><strong>Signed by:</strong> \${signer}</p>
     <p><strong>WhatsApp:</strong> \${s.signerPhone || "Not provided"}</p>
     <p><strong>Signed on:</strong> \${now}</p>
+    <p><strong>Integrity Hash (SHA-256):</strong> <code>\${s.signatureHash || "N/A"}</code></p>
     <hr style="margin:20px 0;border:0;border-top:1px solid #e2e8f0;">
     <h3>Client Signature</h3>
     <img class="sig-img" src="\${signedDataUrl}" alt="Signature">

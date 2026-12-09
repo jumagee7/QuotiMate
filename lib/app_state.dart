@@ -3,6 +3,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:math' as dartMath;
+import 'package:crypto/crypto.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -57,6 +58,7 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
   final List<AppTask> _tasks = [];
   final List<AppEvent> _events = [];
   final List<Project> _projects = [];
+  final List<Worker> _workers = [];
 
   // ── In-app notification centre (persisted, newest first) ───────────────────
   final List<AppNotification> _notifications = [];
@@ -207,6 +209,9 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
       onQuotesUpdated: (cloudQuotes) {
         _checkAndNotifyReconnect();
         if (cloudQuotes.isNotEmpty) {
+          for (final q in cloudQuotes) {
+            _rejectIfTamperedQuote(q);
+          }
           _quotes.clear();
           _quotes.addAll(cloudQuotes);
           _save();
@@ -215,6 +220,9 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
       },
       onInvoicesUpdated: (cloudInvoices) {
         if (cloudInvoices.isNotEmpty) {
+          for (final inv in cloudInvoices) {
+            _rejectIfTamperedInvoice(inv);
+          }
           _invoices.clear();
           _invoices.addAll(cloudInvoices);
           _save();
@@ -274,6 +282,14 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
           notifyListeners();
         }
       },
+      onWorkersUpdated: (cloudWorkers) {
+        if (cloudWorkers.isNotEmpty) {
+          _workers.clear();
+          _workers.addAll(cloudWorkers);
+          _save();
+          notifyListeners();
+        }
+      },
       onSettingsUpdated: (cloudSettings) {
         if (cloudSettings.isNotEmpty) {
           companyName = cloudSettings['companyName'] as String? ?? companyName;
@@ -305,6 +321,7 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
     'tasks': 'tasks',
     'schedules': 'schedules',
     'projects': 'projects',
+    'workers': 'workers',
     'settings': 'workspace settings',
   };
 
@@ -545,6 +562,7 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
   static const _kTasks     = 'qm_tasks';
   static const _kEvents    = 'qm_events';
   static const _kProjects  = 'qm_projects';
+  static const _kWorkers   = 'qm_workers';
   static const _kSettings  = 'qm_settings';
   static const _kProfile   = 'qm_profile';
   static const _kSeeded    = 'qm_seeded';
@@ -597,6 +615,12 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
     if (projectsRaw != null) {
       final list = jsonDecode(projectsRaw) as List<dynamic>;
       _projects.addAll(list.map((e) => Project.fromJson(e as Map<String, dynamic>)));
+    }
+    // Workers
+    final workersRaw = prefs.getString(_kWorkers);
+    if (workersRaw != null) {
+      final list = jsonDecode(workersRaw) as List<dynamic>;
+      _workers.addAll(list.map((e) => Worker.fromJson(e as Map<String, dynamic>)));
     }
     // Settings
     final settingsRaw = prefs.getString(_kSettings);
@@ -659,6 +683,7 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
     await prefs.setString(_kTasks,    jsonEncode(_tasks.map((e)    => e.toJson()).toList()));
     await prefs.setString(_kEvents,   jsonEncode(_events.map((e)   => e.toJson()).toList()));
     await prefs.setString(_kProjects, jsonEncode(_projects.map((e) => e.toJson()).toList()));
+    await prefs.setString(_kWorkers,  jsonEncode(_workers.map((e)  => e.toJson()).toList()));
     await prefs.setString(_kSettings, jsonEncode({
       'companyName': companyName, 'companyPhone': companyPhone,
       'companyEmail': companyEmail, 'companyAddress': companyAddress,
@@ -695,6 +720,7 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
   List<AppTask>         get tasks         => List.unmodifiable(_tasks);
   List<AppEvent>        get events        => List.unmodifiable(_events);
   List<Project>         get projects      => List.unmodifiable(_projects);
+  List<Worker>          get workers       => List.unmodifiable(_workers);
 
   List<Project> get activeProjects => _projects
       .where((p) => p.status == ProjectStatus.inProgress || p.status == ProjectStatus.planning)
@@ -1276,20 +1302,93 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
     return 'Q-$num';
   }
 
+  /// Computes the SHA-256 hex digest over raw decoded PNG signature bytes.
+  /// Matches the browser review page's `sha256Base64Bytes()` helper.
+  static String computeSignatureHash(String signatureBase64) {
+    final comma = signatureBase64.indexOf(',');
+    final b64 = (comma == -1 ? signatureBase64 : signatureBase64.substring(comma + 1))
+        .replaceAll(RegExp(r'\s+'), '');
+    try {
+      return sha256.convert(base64Decode(b64)).toString();
+    } catch (_) {
+      return sha256.convert(utf8.encode(signatureBase64)).toString();
+    }
+  }
+
+  static bool verifySignatureHash(String signatureBase64, String expectedHash) {
+    final comma = signatureBase64.indexOf(',');
+    final b64 = (comma == -1 ? signatureBase64 : signatureBase64.substring(comma + 1))
+        .replaceAll(RegExp(r'\s+'), '');
+    try {
+      final computed = sha256.convert(base64Decode(b64)).toString();
+      return computed == expectedHash;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  void _notifyTamperDetected(String docId) {
+    debugPrint('⚠️ Signature tamper detected on $docId — hash mismatch. Rejecting.');
+    pushNotification(
+      key: 'n_sig_tamper_$docId',
+      title: '⚠️ Signature tampered — $docId',
+      body: 'The signature stored in the cloud for $docId does not match '
+          'its recorded hash. It may have been altered. The document has NOT been marked as signed.',
+      icon: Icons.gpp_bad_rounded,
+      color: Colors.redAccent,
+    );
+  }
+
+  void _rejectIfTamperedQuote(Quote q) {
+    final sig = q.signatureData;
+    final hash = q.signatureHash;
+    if (sig != null && sig.isNotEmpty && hash != null && hash.isNotEmpty) {
+      if (!verifySignatureHash(sig, hash)) {
+        _notifyTamperDetected(q.id);
+        q.signatureData = null;
+        q.signatureHash = null;
+        q.signedAt = null;
+      }
+    }
+  }
+
+  void _rejectIfTamperedInvoice(Invoice inv) {
+    final sig = inv.signatureData;
+    final hash = inv.signatureHash;
+    if (sig != null && sig.isNotEmpty && hash != null && hash.isNotEmpty) {
+      if (!verifySignatureHash(sig, hash)) {
+        _notifyTamperDetected(inv.id);
+        inv.signatureData = null;
+        inv.signatureHash = null;
+        inv.signedAt = null;
+      }
+    }
+  }
+
   void markQuoteSigned(String quoteId, String signatureBase64,
       [DateTime? signedAt, SignatureMetadata? meta]) {
     final idx = _quotes.indexWhere((q) => q.id == quoteId);
     if (idx != -1) {
+      final at = signedAt ?? DateTime.now();
+      // SHA-256 over the raw PNG bytes binds the hash to the exact image pixels.
+      // Replacing signatureData in Firestore changes the hash, making tampering
+      // detectable when the app next reads the document.
+      final hash = computeSignatureHash(signatureBase64);
       _quotes[idx].signatureData = signatureBase64;
-      _quotes[idx].signedAt = signedAt ?? DateTime.now();
+      _quotes[idx].signatureHash = hash;
+      _quotes[idx].signedAt = at;
       _quotes[idx].status = QuoteStatus.approved;
-      if (meta != null) {
-        _quotes[idx].signerName = meta.signerName ?? _quotes[idx].signerName;
-        _quotes[idx].signerPhone = meta.signerPhone ?? _quotes[idx].signerPhone;
-        _quotes[idx].signerDevice = meta.device ?? _quotes[idx].signerDevice;
-        _quotes[idx].signerAppVersion = meta.appVersion ?? _quotes[idx].signerAppVersion;
-        _quotes[idx].signerLocation = meta.location ?? _quotes[idx].signerLocation;
-      }
+      _quotes[idx].needsResign = false;
+      // Revoke the share link once signed — the page will show "already signed"
+      // for any further attempts rather than accepting a second signature.
+      _quotes[idx].shareTokenExpiry = at;
+      // Replace signer evidence cleanly so re-signing never merges stale
+      // location/phone/device values from a previous signature.
+      _quotes[idx].signerName = meta?.signerName;
+      _quotes[idx].signerPhone = meta?.signerPhone;
+      _quotes[idx].signerDevice = meta?.device;
+      _quotes[idx].signerAppVersion = meta?.appVersion;
+      _quotes[idx].signerLocation = meta?.location;
       _save();
       CloudSyncService().saveQuote(_quotes[idx]);
       notifyListeners();
@@ -1300,15 +1399,18 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
       [DateTime? signedAt, SignatureMetadata? meta]) {
     final idx = _invoices.indexWhere((i) => i.id == invoiceId);
     if (idx != -1) {
+      final at = signedAt ?? DateTime.now();
+      final hash = computeSignatureHash(signatureBase64);
       _invoices[idx].signatureData = signatureBase64;
-      _invoices[idx].signedAt = signedAt ?? DateTime.now();
-      if (meta != null) {
-        _invoices[idx].signerName = meta.signerName ?? _invoices[idx].signerName;
-        _invoices[idx].signerPhone = meta.signerPhone ?? _invoices[idx].signerPhone;
-        _invoices[idx].signerDevice = meta.device ?? _invoices[idx].signerDevice;
-        _invoices[idx].signerAppVersion = meta.appVersion ?? _invoices[idx].signerAppVersion;
-        _invoices[idx].signerLocation = meta.location ?? _invoices[idx].signerLocation;
-      }
+      _invoices[idx].signatureHash = hash;
+      _invoices[idx].signedAt = at;
+      _invoices[idx].needsResign = false;
+      _invoices[idx].shareTokenExpiry = at;
+      _invoices[idx].signerName = meta?.signerName;
+      _invoices[idx].signerPhone = meta?.signerPhone;
+      _invoices[idx].signerDevice = meta?.device;
+      _invoices[idx].signerAppVersion = meta?.appVersion;
+      _invoices[idx].signerLocation = meta?.location;
       _save();
       CloudSyncService().saveInvoice(_invoices[idx]);
       notifyListeners();
@@ -1400,6 +1502,17 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
         : await CloudSyncService().fetchQuoteFromCloud(docId);
     final sig = data?['signatureData'] as String?;
     if (sig == null || sig.isEmpty) return null;
+
+    // Tamper check: if a signatureHash was stored with the original signature,
+    // recompute it and refuse the document if they don't match or fail decoding.
+    final storedHash = data?['signatureHash'] as String?;
+    if (storedHash != null && storedHash.isNotEmpty) {
+      if (!verifySignatureHash(sig, storedHash)) {
+        _notifyTamperDetected(docId);
+        return null;
+      }
+    }
+
     String? text(String key) {
       final v = data?[key];
       return v is String && v.isNotEmpty ? v : null;
@@ -1422,6 +1535,64 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
     final rand = dartMath.Random.secure();
     final bytes = List<int>.generate(16, (_) => rand.nextInt(256));
     return bytes.map((b) => b.toRadixString(16).padLeft(2, '0')).join();
+  }
+
+  /// Issues a fresh share token with a 48-hour expiry. Call this every time a
+  /// review link is generated so the client's URL stops accepting signatures
+  /// once it expires (or once the document is signed, whichever comes first).
+  void refreshShareToken(String quoteId) {
+    final idx = _quotes.indexWhere((q) => q.id == quoteId);
+    if (idx == -1) return;
+    // Don't refresh if already signed — caller must explicitly re-open for
+    // re-signing via reopenQuoteForResigning() first.
+    if ((_quotes[idx].signatureData ?? '').isNotEmpty) return;
+    _quotes[idx].shareToken = generateShareToken();
+    _quotes[idx].shareTokenExpiry = DateTime.now().add(const Duration(hours: 48));
+    _save();
+    CloudSyncService().saveQuote(_quotes[idx]);
+    notifyListeners();
+  }
+
+  /// Safely re-opens an already-signed (or updated) quote for re-signing:
+  /// clears the superseded signature locally and in Firestore, resets status to
+  /// pending if it was approved, flags [Quote.needsResign], and rotates to a
+  /// brand-new 48-hour [shareToken] so all previously shared links stop working.
+  void reopenQuoteForResigning(String quoteId) {
+    final idx = _quotes.indexWhere((q) => q.id == quoteId);
+    if (idx == -1) return;
+    final q = _quotes[idx];
+    final hadSignature = (q.signatureData ?? '').isNotEmpty;
+    q.signatureData = null;
+    q.signatureHash = null;
+    q.signedAt = null;
+    q.signerName = null;
+    q.signerPhone = null;
+    q.signerDevice = null;
+    q.signerAppVersion = null;
+    q.signerLocation = null;
+    if (q.status == QuoteStatus.approved) {
+      q.status = QuoteStatus.pending;
+    }
+    if (hadSignature || q.updatedAt != null) {
+      q.needsResign = true;
+    }
+    q.shareToken = generateShareToken();
+    q.shareTokenExpiry = DateTime.now().add(const Duration(hours: 48));
+    _save();
+    _trackWrite();
+    CloudSyncService().clearQuoteSignatureInCloud(q);
+    notifyListeners();
+  }
+
+  void refreshInvoiceShareToken(String invoiceId) {
+    final idx = _invoices.indexWhere((i) => i.id == invoiceId);
+    if (idx == -1) return;
+    if ((_invoices[idx].signatureData ?? '').isNotEmpty) return;
+    _invoices[idx].shareToken = generateShareToken();
+    _invoices[idx].shareTokenExpiry = DateTime.now().add(const Duration(hours: 48));
+    _save();
+    CloudSyncService().saveInvoice(_invoices[idx]);
+    notifyListeners();
   }
 
   // ── Invoices ───────────────────────────────────────────────────────────────
@@ -1674,10 +1845,107 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
         inv.projectName = null;
         CloudSyncService().saveInvoice(inv);
       }
+      for (final w in _workers.where((w) => w.projectId == id)) {
+        w.projectId = null;
+        w.projectName = null;
+        CloudSyncService().saveWorker(w);
+      }
     }
     _projects.removeWhere((p) => p.id == id);
     _save();
     CloudSyncService().deleteProject(id);
+    notifyListeners();
+  }
+
+  // ── Workers Register ───────────────────────────────────────────────────────
+  Worker? getWorker(String id) {
+    for (final w in _workers) {
+      if (w.id == id) return w;
+    }
+    return null;
+  }
+
+  void addWorker(Worker worker) {
+    final idx = _workers.indexWhere((w) => w.id == worker.id);
+    if (idx != -1) {
+      _workers[idx] = worker;
+    } else {
+      _workers.insert(0, worker);
+    }
+    _save();
+    _trackWrite();
+    CloudSyncService().saveWorker(worker);
+    notifyListeners();
+  }
+
+  void updateWorker(Worker worker) {
+    final idx = _workers.indexWhere((w) => w.id == worker.id);
+    if (idx != -1) {
+      _workers[idx] = worker;
+      _save();
+      _trackWrite();
+      CloudSyncService().saveWorker(worker);
+      notifyListeners();
+    }
+  }
+
+  void deleteWorker(String id) {
+    _workers.removeWhere((w) => w.id == id);
+    _save();
+    _trackWrite();
+    CloudSyncService().deleteWorker(id);
+    notifyListeners();
+  }
+
+  void addWorkerAttendance(String workerId, AttendanceEntry entry) {
+    final idx = _workers.indexWhere((w) => w.id == workerId);
+    if (idx == -1) return;
+    // Replace existing attendance entry on the same calendar date if present,
+    // so tapping "Full Day" / "Half Day" for today stays idempotent.
+    final sameDayIdx = _workers[idx].attendance.indexWhere((a) =>
+        a.date.year == entry.date.year &&
+        a.date.month == entry.date.month &&
+        a.date.day == entry.date.day);
+    if (sameDayIdx != -1) {
+      _workers[idx].attendance[sameDayIdx] = entry;
+    } else {
+      _workers[idx].attendance.insert(0, entry);
+      _workers[idx].attendance.sort((a, b) => b.date.compareTo(a.date));
+    }
+    _save();
+    _trackWrite();
+    CloudSyncService().saveWorker(_workers[idx]);
+    notifyListeners();
+  }
+
+  void deleteWorkerAttendance(String workerId, String entryId) {
+    final idx = _workers.indexWhere((w) => w.id == workerId);
+    if (idx == -1) return;
+    _workers[idx].attendance.removeWhere((a) => a.id == entryId);
+    _save();
+    _trackWrite();
+    CloudSyncService().saveWorker(_workers[idx]);
+    notifyListeners();
+  }
+
+  void addWorkerPayment(String workerId, WagePayment payment) {
+    final idx = _workers.indexWhere((w) => w.id == workerId);
+    if (idx == -1) return;
+    _workers[idx].payments.insert(0, payment);
+    _workers[idx].payments.sort((a, b) => b.date.compareTo(a.date));
+    _save();
+    _trackWrite();
+    CloudSyncService().saveWorker(_workers[idx]);
+    notifyListeners();
+  }
+
+  void deleteWorkerPayment(String workerId, String paymentId) {
+    final idx = _workers.indexWhere((w) => w.id == workerId);
+    if (idx == -1) return;
+    _workers[idx].payments.removeWhere((p) => p.id == paymentId);
+    _save();
+    _trackWrite();
+    CloudSyncService().saveWorker(_workers[idx]);
     notifyListeners();
   }
 
@@ -1836,7 +2104,7 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
     await prefs.clear();
     _clients.clear(); _products.clear(); _quotes.clear();
     _invoices.clear(); _tasks.clear(); _events.clear();
-    _projects.clear();
+    _projects.clear(); _workers.clear();
     _loaded = false;
     await _seedDefaults();
     _uploadProductsToCloud();

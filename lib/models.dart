@@ -307,6 +307,13 @@ class Quote {
   String? signerLocation;
   String? signerPhone;
   String? shareToken;     // unique share UUID
+  String? signatureHash;  // SHA-256 hex digest of signatureData — tamper detection
+  DateTime? shareTokenExpiry; // when the review link stops accepting new signatures
+  DateTime? updatedAt;    // stamped when quote content is modified after creation
+  bool needsResign;       // true when edited after a previous signature
+
+  bool get isSigned => signatureData != null && signatureData!.isNotEmpty;
+  bool get isUpdated => updatedAt != null;
 
   SignatureMetadata get signerMetadata => SignatureMetadata(
         signerName: signerName,
@@ -338,6 +345,10 @@ class Quote {
     this.signerLocation,
     this.signerPhone,
     this.shareToken,
+    this.signatureHash,
+    this.shareTokenExpiry,
+    this.updatedAt,
+    this.needsResign = false,
   });
 
   double get subtotal => categories.fold(0, (sum, cat) => sum + cat.subtotal);
@@ -393,6 +404,10 @@ class Quote {
     signerLocation: j['signerLocation'] as String?,
     signerPhone: j['signerPhone'] as String?,
     shareToken: j['shareToken'] as String?,
+    signatureHash: j['signatureHash'] as String?,
+    shareTokenExpiry: j['shareTokenExpiry'] != null ? DateTime.tryParse(j['shareTokenExpiry'] as String) : null,
+    updatedAt: j['updatedAt'] != null ? DateTime.tryParse(j['updatedAt'] as String) : null,
+    needsResign: j['needsResign'] as bool? ?? false,
     categories: (j['categories'] as List<dynamic>? ?? [])
         .map((e) => QuoteCategory.fromJson(e as Map<String, dynamic>))
         .toList(),
@@ -415,6 +430,10 @@ class Quote {
     if (signerLocation != null) 'signerLocation': signerLocation,
     if (signerPhone != null) 'signerPhone': signerPhone,
     if (shareToken != null) 'shareToken': shareToken,
+    if (signatureHash != null) 'signatureHash': signatureHash,
+    if (shareTokenExpiry != null) 'shareTokenExpiry': shareTokenExpiry!.toIso8601String(),
+    if (updatedAt != null) 'updatedAt': updatedAt!.toIso8601String(),
+    if (needsResign) 'needsResign': needsResign,
     'categories': categories.map((c) => c.toJson()).toList(),
   };
 }
@@ -443,6 +462,13 @@ class Invoice {
   String? signerLocation;
   String? signerPhone;
   String? shareToken;     // unique share UUID
+  String? signatureHash;  // SHA-256 hex digest of signatureData — tamper detection
+  DateTime? shareTokenExpiry; // when the review link stops accepting new signatures
+  DateTime? updatedAt;    // stamped when quote content is modified after creation
+  bool needsResign;       // true when edited after a previous signature
+
+  bool get isSigned => signatureData != null && signatureData!.isNotEmpty;
+  bool get isUpdated => updatedAt != null;
 
   SignatureMetadata get signerMetadata => SignatureMetadata(
         signerName: signerName,
@@ -475,6 +501,10 @@ class Invoice {
     this.signerLocation,
     this.signerPhone,
     this.shareToken,
+    this.signatureHash,
+    this.shareTokenExpiry,
+    this.updatedAt,
+    this.needsResign = false,
   });
 
   double get subtotal => categories.fold(0, (sum, cat) => sum + cat.subtotal);
@@ -528,11 +558,15 @@ class Invoice {
         signatureData: j['signatureData'] as String?,
         signedAt: j['signedAt'] != null ? DateTime.tryParse(j['signedAt'] as String) : null,
         signerName: j['signerName'] as String?,
-    signerDevice: j['signerDevice'] as String?,
+        signerDevice: j['signerDevice'] as String?,
         signerAppVersion: j['signerAppVersion'] as String?,
         signerLocation: j['signerLocation'] as String?,
         signerPhone: j['signerPhone'] as String?,
         shareToken: j['shareToken'] as String?,
+        signatureHash: j['signatureHash'] as String?,
+        shareTokenExpiry: j['shareTokenExpiry'] != null ? DateTime.tryParse(j['shareTokenExpiry'] as String) : null,
+        updatedAt: j['updatedAt'] != null ? DateTime.tryParse(j['updatedAt'] as String) : null,
+        needsResign: j['needsResign'] as bool? ?? false,
         categories: (j['categories'] as List<dynamic>? ?? [])
             .map((e) => QuoteCategory.fromJson(e as Map<String, dynamic>))
             .toList(),
@@ -591,6 +625,10 @@ class Invoice {
     if (signerLocation != null) 'signerLocation': signerLocation,
     if (signerPhone != null) 'signerPhone': signerPhone,
     if (shareToken != null) 'shareToken': shareToken,
+    if (signatureHash != null) 'signatureHash': signatureHash,
+    if (shareTokenExpiry != null) 'shareTokenExpiry': shareTokenExpiry!.toIso8601String(),
+    if (updatedAt != null) 'updatedAt': updatedAt!.toIso8601String(),
+    if (needsResign) 'needsResign': needsResign,
     'categories': categories.map((c) => c.toJson()).toList(),
   };
 }
@@ -1332,4 +1370,175 @@ class Project {
     createdAt: createdAt,
     updatedAt: DateTime.now(),
   );
+}
+
+// ── Workers Register ──────────────────────────────────────────────────────────
+
+enum WorkerStatus { active, onLeave, terminated }
+
+extension WorkerStatusExt on WorkerStatus {
+  String get label {
+    switch (this) {
+      case WorkerStatus.active:     return 'Active';
+      case WorkerStatus.onLeave:    return 'On Leave';
+      case WorkerStatus.terminated: return 'Terminated';
+    }
+  }
+
+  Color get color {
+    switch (this) {
+      case WorkerStatus.active:     return Color(0xFF10B981);
+      case WorkerStatus.onLeave:    return Color(0xFFFFC107);
+      case WorkerStatus.terminated: return Color(0xFFEF4444);
+    }
+  }
+}
+
+/// A single day's attendance record for a worker.
+class AttendanceEntry {
+  final String id;
+  final DateTime date;
+  /// true = full day, false = half day
+  final bool fullDay;
+  final String notes;
+
+  const AttendanceEntry({
+    required this.id,
+    required this.date,
+    this.fullDay = true,
+    this.notes = '',
+  });
+
+  /// Days value: 1.0 for full day, 0.5 for half day.
+  double get days => fullDay ? 1.0 : 0.5;
+
+  factory AttendanceEntry.fromJson(Map<String, dynamic> j) => AttendanceEntry(
+    id: j['id'] as String? ?? '',
+    date: DateTime.tryParse(j['date'] as String? ?? '') ?? DateTime.now(),
+    fullDay: j['fullDay'] as bool? ?? true,
+    notes: j['notes'] as String? ?? '',
+  );
+
+  Map<String, dynamic> toJson() => {
+    'id': id,
+    'date': date.toIso8601String(),
+    'fullDay': fullDay,
+    'notes': notes,
+  };
+}
+
+/// A payment record (wage advance or final payout) for a worker.
+class WagePayment {
+  final String id;
+  final DateTime date;
+  final double amount;
+  final String notes;
+
+  const WagePayment({
+    required this.id,
+    required this.date,
+    required this.amount,
+    this.notes = '',
+  });
+
+  factory WagePayment.fromJson(Map<String, dynamic> j) => WagePayment(
+    id: j['id'] as String? ?? '',
+    date: DateTime.tryParse(j['date'] as String? ?? '') ?? DateTime.now(),
+    amount: (j['amount'] as num?)?.toDouble() ?? 0.0,
+    notes: j['notes'] as String? ?? '',
+  );
+
+  Map<String, dynamic> toJson() => {
+    'id': id,
+    'date': date.toIso8601String(),
+    'amount': amount,
+    'notes': notes,
+  };
+}
+
+/// A worker on a job site with attendance tracking and wage calculation.
+class Worker {
+  final String id;
+  String name;
+  String role;
+  String phone;
+  /// Daily rate in the workspace currency.
+  double dailyRate;
+  WorkerStatus status;
+  /// Optional link to a project.
+  String? projectId;
+  String? projectName;
+  final List<AttendanceEntry> attendance;
+  final List<WagePayment> payments;
+  final DateTime createdAt;
+
+  Worker({
+    required this.id,
+    required this.name,
+    this.role = 'General Worker',
+    this.phone = '',
+    required this.dailyRate,
+    this.status = WorkerStatus.active,
+    this.projectId,
+    this.projectName,
+    List<AttendanceEntry>? attendance,
+    List<WagePayment>? payments,
+    DateTime? createdAt,
+  })  : attendance = attendance ?? [],
+        payments = payments ?? [],
+        createdAt = createdAt ?? DateTime.now();
+
+  /// Total days worked (full = 1.0, half = 0.5).
+  double get totalDaysWorked =>
+      attendance.fold(0.0, (s, e) => s + e.days);
+
+  /// Total gross wages earned.
+  double get totalWagesEarned => totalDaysWorked * dailyRate;
+
+  /// Total payments already made.
+  double get totalPaid =>
+      payments.fold(0.0, (s, p) => s + p.amount);
+
+  /// Outstanding balance.
+  double get balance => totalWagesEarned - totalPaid;
+
+  /// Days worked in a given month (year+month).
+  double daysInMonth(int year, int month) => attendance
+      .where((e) => e.date.year == year && e.date.month == month)
+      .fold(0.0, (s, e) => s + e.days);
+
+  factory Worker.fromJson(Map<String, dynamic> j) => Worker(
+    id: j['id'] as String? ?? '',
+    name: j['name'] as String? ?? '',
+    role: j['role'] as String? ?? 'General Worker',
+    phone: j['phone'] as String? ?? '',
+    dailyRate: (j['dailyRate'] as num?)?.toDouble() ?? 0.0,
+    status: WorkerStatus.values.firstWhere(
+      (s) => s.name == (j['status'] as String?),
+      orElse: () => WorkerStatus.active,
+    ),
+    projectId: j['projectId'] as String?,
+    projectName: j['projectName'] as String?,
+    attendance: (j['attendance'] as List<dynamic>? ?? [])
+        .map((e) => AttendanceEntry.fromJson(e as Map<String, dynamic>))
+        .toList(),
+    payments: (j['payments'] as List<dynamic>? ?? [])
+        .map((e) => WagePayment.fromJson(e as Map<String, dynamic>))
+        .toList(),
+    createdAt: DateTime.tryParse(j['createdAt'] as String? ?? '') ?? DateTime.now(),
+  );
+
+  Map<String, dynamic> toJson() => {
+    'id': id,
+    'name': name,
+    'role': role,
+    'phone': phone,
+    'dailyRate': dailyRate,
+    'status': status.name,
+    if (projectId != null) 'projectId': projectId,
+    if (projectName != null) 'projectName': projectName,
+    'attendance': attendance.map((e) => e.toJson()).toList(),
+    'payments': payments.map((p) => p.toJson()).toList(),
+    'createdAt': createdAt.toIso8601String(),
+  };
 }
