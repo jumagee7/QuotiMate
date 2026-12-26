@@ -151,6 +151,12 @@ class ReviewServerService {
     final id = request.uri.queryParameters['id'] ?? '';
     final reqToken = request.uri.queryParameters['token'] ?? '';
     final serverUrl = 'http://$_localIp:$_port';
+    if (type != 'quote' && type != 'quotation' && type != 'invoice') {
+      res.statusCode = HttpStatus.badRequest;
+      res.write('Unsupported document type.');
+      await res.close();
+      return;
+    }
 
     if (type == 'invoice') {
       final invoice = _appState!.invoices.where((i) => i.id == id).firstOrNull;
