@@ -104,7 +104,7 @@ class ReviewServerService {
     // The review page is served by this same LAN origin. Do not expose the
     // signing endpoint to arbitrary browser origins.
     final allowedOrigin = 'http://$_localIp:$_port';
-    final requestOrigin = request.headers.value(HttpHeaders.originHeader);
+    final requestOrigin = request.headers.value('origin');
     if (requestOrigin != null && requestOrigin != allowedOrigin) {
       res.statusCode = HttpStatus.forbidden;
       await res.close();
