@@ -100,8 +100,17 @@ class ReviewServerService {
   Future<void> _handleRequest(HttpRequest request) async {
     final res = request.response;
 
-    // Apply CORS headers to all responses
-    res.headers.set('Access-Control-Allow-Origin', '*');
+    // The review page is served by this same LAN origin. Do not expose the
+    // signing endpoint to arbitrary browser origins.
+    final allowedOrigin = 'http://$_localIp:$_port';
+    final requestOrigin = request.headers.value(HttpHeaders.originHeader);
+    if (requestOrigin != null && requestOrigin != allowedOrigin) {
+      res.statusCode = HttpStatus.forbidden;
+      await res.close();
+      return;
+    }
+    res.headers.set('Access-Control-Allow-Origin', allowedOrigin);
+    res.headers.set('Vary', 'Origin');
     res.headers.set('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
     res.headers.set('Access-Control-Allow-Headers', 'Content-Type');
 
@@ -156,9 +165,10 @@ class ReviewServerService {
       final alreadySigned = (invoice.signatureData ?? '').isNotEmpty;
       final expiry = invoice.shareTokenExpiry;
       final expired = expiry != null && DateTime.now().isAfter(expiry);
-      final tokenMismatch = (invoice.shareToken != null && invoice.shareToken!.isNotEmpty) &&
+      final tokenMismatch = invoice.shareToken == null ||
+          invoice.shareToken!.isEmpty || reqToken.isEmpty ||
           reqToken != invoice.shareToken;
-      if (!alreadySigned && (expired || tokenMismatch)) {
+      if (tokenMismatch || (!alreadySigned && expired)) {
         res.statusCode = HttpStatus.gone;
         res.headers.contentType = ContentType('text', 'html', charset: 'utf-8');
         res.write(_expiredHtml(
@@ -195,9 +205,10 @@ class ReviewServerService {
     final alreadySigned = (quote.signatureData ?? '').isNotEmpty;
     final expiry = quote.shareTokenExpiry;
     final expired = expiry != null && DateTime.now().isAfter(expiry);
-    final tokenMismatch = (quote.shareToken != null && quote.shareToken!.isNotEmpty) &&
+    final tokenMismatch = quote.shareToken == null ||
+        quote.shareToken!.isEmpty || reqToken.isEmpty ||
         reqToken != quote.shareToken;
-    if (!alreadySigned && (expired || tokenMismatch)) {
+    if (tokenMismatch || (!alreadySigned && expired)) {
       res.statusCode = HttpStatus.gone;
       res.headers.contentType = ContentType('text', 'html', charset: 'utf-8');
       res.write(_expiredHtml(
@@ -228,8 +239,37 @@ class ReviewServerService {
     }
 
     try {
-      final bodyStr = await utf8.decoder.bind(request).join();
-      final data = jsonDecode(bodyStr) as Map<String, dynamic>;
+      const maxBodyBytes = 2 * 1024 * 1024;
+      if (request.contentLength > maxBodyBytes) {
+        res.statusCode = HttpStatus.requestEntityTooLarge;
+        res.headers.contentType = ContentType.json;
+        res.write(jsonEncode({'error': 'Signature request is too large.'}));
+        await res.close();
+        return;
+      }
+      final bodyBytes = BytesBuilder(copy: false);
+      var receivedBytes = 0;
+      await for (final chunk in request) {
+        receivedBytes += chunk.length;
+        if (receivedBytes > maxBodyBytes) {
+          res.statusCode = HttpStatus.requestEntityTooLarge;
+          res.headers.contentType = ContentType.json;
+          res.write(jsonEncode({'error': 'Signature request is too large.'}));
+          await res.close();
+          return;
+        }
+        bodyBytes.add(chunk);
+      }
+      final bodyStr = utf8.decode(bodyBytes.takeBytes());
+      final decoded = jsonDecode(bodyStr);
+      if (decoded is! Map<String, dynamic>) {
+        res.statusCode = HttpStatus.badRequest;
+        res.headers.contentType = ContentType.json;
+        res.write(jsonEncode({'error': 'Invalid request body.'}));
+        await res.close();
+        return;
+      }
+      final data = decoded;
 
       final docId = data['docId'] as String? ?? '';
       final docType = data['docType'] as String? ?? 'Quotation';
@@ -268,8 +308,33 @@ class ReviewServerService {
         return;
       }
 
-      final isInvoice = docType.toLowerCase() == 'invoice';
+      final normalizedType = docType.toLowerCase();
+      if (normalizedType != 'invoice' && normalizedType != 'quotation') {
+        res.statusCode = HttpStatus.badRequest;
+        res.headers.contentType = ContentType.json;
+        res.write(jsonEncode({'error': 'Unsupported document type.'}));
+        await res.close();
+        return;
+      }
+      final isInvoice = normalizedType == 'invoice';
       final submittedToken = text('shareToken') ?? '';
+      final exists = isInvoice
+          ? _appState!.invoices.any((i) => i.id == docId)
+          : _appState!.quotes.any((q) => q.id == docId);
+      if (!exists) {
+        res.statusCode = HttpStatus.notFound;
+        res.headers.contentType = ContentType.json;
+        res.write(jsonEncode({'error': 'Document not found.'}));
+        await res.close();
+        return;
+      }
+      if (submittedToken.isEmpty) {
+        res.statusCode = HttpStatus.forbidden;
+        res.headers.contentType = ContentType.json;
+        res.write(jsonEncode({'error': 'A valid review token is required.'}));
+        await res.close();
+        return;
+      }
 
       // Block submissions against expired, superseded-token, or already-signed links
       if (isInvoice) {
@@ -277,8 +342,8 @@ class ReviewServerService {
         if (inv != null) {
           final alreadySigned = (inv.signatureData ?? '').isNotEmpty;
           final expiry = inv.shareTokenExpiry;
-          final tokenMismatch = (inv.shareToken != null && inv.shareToken!.isNotEmpty) &&
-              submittedToken != inv.shareToken;
+          final tokenMismatch = inv.shareToken == null ||
+              inv.shareToken!.isEmpty || submittedToken != inv.shareToken;
           if (alreadySigned || tokenMismatch || (expiry != null && DateTime.now().isAfter(expiry))) {
             res.statusCode = HttpStatus.gone;
             res.headers.contentType = ContentType.json;
@@ -292,8 +357,8 @@ class ReviewServerService {
         if (q != null) {
           final alreadySigned = (q.signatureData ?? '').isNotEmpty;
           final expiry = q.shareTokenExpiry;
-          final tokenMismatch = (q.shareToken != null && q.shareToken!.isNotEmpty) &&
-              submittedToken != q.shareToken;
+          final tokenMismatch = q.shareToken == null ||
+              q.shareToken!.isEmpty || submittedToken != q.shareToken;
           if (alreadySigned || tokenMismatch || (expiry != null && DateTime.now().isAfter(expiry))) {
             res.statusCode = HttpStatus.gone;
             res.headers.contentType = ContentType.json;
@@ -303,10 +368,6 @@ class ReviewServerService {
           }
         }
       }
-      final exists = isInvoice
-          ? _appState!.invoices.any((i) => i.id == docId)
-          : _appState!.quotes.any((q) => q.id == docId);
-
       if (exists) {
         final String clientName;
         if (isInvoice) {
@@ -319,8 +380,6 @@ class ReviewServerService {
               _appState!.quotes.firstWhere((q) => q.id == docId).clientName;
         }
         _appState!.announceSignatureApplied(clientName, docId, meta);
-      } else {
-        debugPrint('Sign API: $docType #$docId not found in this app instance.');
       }
 
       final who = meta.signerName ?? 'Client';
