@@ -277,6 +277,66 @@ class CloudSyncService extends ChangeNotifier {
     }
   }
 
+  /// First-login migration for local/guest data. Existing cloud documents win;
+  /// only missing IDs are uploaded, so a new device can preserve its local
+  /// work without overwriting records already stored in the workspace.
+  Future<void> migrateLocalDataToCloud({
+    required List<Quote> quotes,
+    required List<Invoice> invoices,
+    required List<Client> clients,
+    required List<Product> products,
+    required List<AppTask> tasks,
+    required List<AppEvent> events,
+    required List<Project> projects,
+    required List<Worker> workers,
+    required Map<String, dynamic> settings,
+  }) async {
+    if (!_firebaseAvailable || FirebaseAuth.instance.currentUser == null) {
+      throw StateError('A live Firebase session is required for local-data migration.');
+    }
+
+    Future<void> uploadMissing<T>(
+      CollectionReference? collection,
+      List<T> records,
+      String Function(T) idOf,
+      Map<String, dynamic> Function(T) encode,
+    ) async {
+      if (collection == null || records.isEmpty) return;
+      final remote = await collection.get(
+        const GetOptions(source: Source.server),
+      );
+      final existingIds = remote.docs.map((doc) => doc.id).toSet();
+      final missing = records.where((record) => !existingIds.contains(idOf(record))).toList();
+      for (var offset = 0; offset < missing.length; offset += 450) {
+        final batch = FirebaseFirestore.instance.batch();
+        final end = (offset + 450 < missing.length) ? offset + 450 : missing.length;
+        for (final record in missing.sublist(offset, end)) {
+          batch.set(collection.doc(idOf(record)), encode(record));
+        }
+        await batch.commit();
+      }
+    }
+
+    await uploadMissing<Quote>(_quotesCol, quotes, (v) => v.id, (v) => v.toJson());
+    await uploadMissing<Invoice>(_invoicesCol, invoices, (v) => v.id, (v) => v.toJson());
+    await uploadMissing<Client>(_clientsCol, clients, (v) => v.id, (v) => v.toJson());
+    await uploadMissing<Product>(_productsCol, products, (v) => v.id, (v) => v.toJson());
+    await uploadMissing<AppTask>(_tasksCol, tasks, (v) => v.id, (v) => v.toJson());
+    await uploadMissing<AppEvent>(_eventsCol, events, (v) => v.id, (v) => v.toJson());
+    await uploadMissing<Project>(_projectsCol, projects, (v) => v.id, (v) => v.toJson());
+    await uploadMissing<Worker>(_workersCol, workers, (v) => v.id, (v) => v.toJson());
+
+    final settingsRef = _settingsDoc;
+    if (settingsRef != null) {
+      final remoteSettings = await settingsRef.get(
+        const GetOptions(source: Source.server),
+      );
+      if (!remoteSettings.exists) {
+        await settingsRef.set(settings);
+      }
+    }
+  }
+
   // ── Sync Operations ────────────────────────────────────────────────────────
   Future<void> saveQuote(Quote quote) async {
     if (!_firebaseAvailable) return;
