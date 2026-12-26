@@ -459,8 +459,8 @@ class NotificationService {
     // A channel the user muted, lowered to silent, or stripped of sound keeps
     // accepting posts while dropping the sound/heads-up. Android freezes those
     // choices, so the app can only report them.
-    var alarmChannelActive = true;
-    var reminderChannelActive = true;
+    var alarmChannelActive = false;
+    var reminderChannelActive = false;
     try {
       final channels = await android.getNotificationChannels();
       final alarm = channels?.where((c) => c.id == _alarmChannelId).firstOrNull;
