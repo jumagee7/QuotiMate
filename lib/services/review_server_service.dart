@@ -308,11 +308,36 @@ class ReviewServerService {
       }
 
       // The browser client always submits a SHA-256 digest of the decoded PNG.
-      // Requiring it prevents unsigned/unverifiable payloads from being accepted.
+      // Requiring it prevents unverifiable payloads from being accepted.
       final submittedHash = text('signatureHash');
       if (submittedHash == null ||
-          !RegExp(r'^[a-fA-F0-9]{64}
-
+          !RegExp(r'^[a-fA-F0-9]{64}$').hasMatch(submittedHash) ||
+          !AppState.verifySignatureHash(sigBase64, submittedHash)) {
+        res.statusCode = HttpStatus.badRequest;
+        res.headers.contentType = ContentType.json;
+        res.write(jsonEncode({'error': 'Signature integrity check failed.'}));
+        await res.close();
+        return;
+      }
+      try {
+        final rawSignature = sigBase64.contains(',')
+            ? sigBase64.substring(sigBase64.indexOf(',') + 1)
+            : sigBase64;
+        final signatureBytes = base64Decode(rawSignature);
+        if (signatureBytes.length < 8 ||
+            signatureBytes[0] != 0x89 ||
+            signatureBytes[1] != 0x50 ||
+            signatureBytes[2] != 0x4E ||
+            signatureBytes[3] != 0x47) {
+          throw const FormatException('Signature is not a PNG image.');
+        }
+      } catch (_) {
+        res.statusCode = HttpStatus.badRequest;
+        res.headers.contentType = ContentType.json;
+        res.write(jsonEncode({'error': 'Invalid signature image.'}));
+        await res.close();
+        return;
+      }
       final normalizedType = docType.toLowerCase();
       if (normalizedType != 'invoice' && normalizedType != 'quotation') {
         res.statusCode = HttpStatus.badRequest;
