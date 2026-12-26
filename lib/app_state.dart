@@ -199,8 +199,10 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
     }
     if (_syncingForUid == uid) return;
     _syncingForUid = uid;
-    _startCloudSyncListeners();
+    // Backfill the local catalogue before listening. Otherwise an initial
+    // empty server snapshot can race the upload and be mistaken for a delete.
     await _uploadProductsToCloud();
+    _startCloudSyncListeners();
   }
 
   void _startCloudSyncListeners() {
@@ -237,12 +239,11 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
         notifyListeners();
       },
       onProductsUpdated: (cloudProducts) {
-        if (cloudProducts.isNotEmpty) {
-          _products.clear();
-          _products.addAll(cloudProducts);
-          _save();
-          notifyListeners();
-        }
+        _products
+          ..clear()
+          ..addAll(cloudProducts);
+        _save();
+        notifyListeners();
         // Toast feedback on the first retrieval snapshot of this session
         if (!_productsRetrievalToastShown) {
           _productsRetrievalToastShown = true;
