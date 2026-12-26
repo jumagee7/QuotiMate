@@ -198,9 +198,55 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
       return;
     }
     if (_syncingForUid == uid) return;
+
+    // A first sign-in may be upgrading a local/guest workspace. Migrate its
+    // records before applying authoritative server snapshots, otherwise an
+    // initially empty cloud collection could erase local-only work.
+    final prefs = await SharedPreferences.getInstance();
+    final migrationKey = 'qm_cloud_migrated_$uid';
+    if (!(prefs.getBool(migrationKey) ?? false)) {
+      try {
+        await CloudSyncService().migrateLocalDataToCloud(
+          quotes: _quotes,
+          invoices: _invoices,
+          clients: _clients,
+          products: _products,
+          tasks: _tasks,
+          events: _events,
+          projects: _projects,
+          workers: _workers,
+          settings: {
+            'companyName': companyName,
+            'companyPhone': companyPhone,
+            'companyEmail': companyEmail,
+            'companyAddress': companyAddress,
+            'companyKraPin': companyKraPin,
+            'preparedBy': preparedBy,
+            'defaultExpiryDays': defaultExpiryDays,
+            'currency': currency,
+            'pdfTemplate': pdfTemplate,
+            'defaultVatPercent': defaultVatPercent,
+            'defaultPaymentTerms': defaultPaymentTerms,
+            'defaultNotes': defaultNotes,
+            'notificationsEnabled': notificationsEnabled,
+            'alarmBuzzEnabled': alarmBuzzEnabled,
+            'nextQuoteNumber': nextQuoteNumber,
+          },
+        );
+        await prefs.setBool(migrationKey, true);
+      } catch (e) {
+        debugPrint('Local workspace migration failed; cloud listeners remain paused: $e');
+        showToast(
+          'Local data was kept on this device. Cloud sync could not finish the first-time migration.',
+          color: const Color(0xFFB71C1C),
+          duration: const Duration(seconds: 6),
+        );
+        return;
+      }
+    }
+
     _syncingForUid = uid;
-    // Backfill the local catalogue before listening. Otherwise an initial
-    // empty server snapshot can race the upload and be mistaken for a delete.
+    // Keep the catalogue backfill for products added after the first migration.
     await _uploadProductsToCloud();
     _startCloudSyncListeners();
   }
