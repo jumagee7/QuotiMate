@@ -143,7 +143,10 @@ class CloudSyncService extends ChangeNotifier {
 
     // Listen to Quotes
     _quotesSub?.cancel();
-    _quotesSub = _quotesCol?.snapshots().listen((snap) {
+    _quotesSub = _quotesCol?.snapshots(includeMetadataChanges: true).listen((snap) {
+      // Do not treat an empty local cache as an authoritative deletion. Wait
+      // for the server-backed snapshot before replacing persisted local data.
+      if (snap.metadata.isFromCache) return;
       final quotes = snap.docs.map((d) {
         final data = d.data() as Map<String, dynamic>;
         data['id'] = d.id;
@@ -155,7 +158,10 @@ class CloudSyncService extends ChangeNotifier {
 
     // Listen to Invoices
     _invoicesSub?.cancel();
-    _invoicesSub = _invoicesCol?.snapshots().listen((snap) {
+    _invoicesSub = _invoicesCol?.snapshots(includeMetadataChanges: true).listen((snap) {
+      // Do not treat an empty local cache as an authoritative deletion. Wait
+      // for the server-backed snapshot before replacing persisted local data.
+      if (snap.metadata.isFromCache) return;
       final invoices = snap.docs.map((d) {
         final data = d.data() as Map<String, dynamic>;
         data['id'] = d.id;
@@ -167,7 +173,10 @@ class CloudSyncService extends ChangeNotifier {
 
     // Listen to Clients
     _clientsSub?.cancel();
-    _clientsSub = _clientsCol?.snapshots().listen((snap) {
+    _clientsSub = _clientsCol?.snapshots(includeMetadataChanges: true).listen((snap) {
+      // Do not treat an empty local cache as an authoritative deletion. Wait
+      // for the server-backed snapshot before replacing persisted local data.
+      if (snap.metadata.isFromCache) return;
       final clients = snap.docs.map((d) {
         final data = d.data() as Map<String, dynamic>;
         data['id'] = d.id;
@@ -179,7 +188,10 @@ class CloudSyncService extends ChangeNotifier {
 
     // Listen to Products
     _productsSub?.cancel();
-    _productsSub = _productsCol?.snapshots().listen((snap) {
+    _productsSub = _productsCol?.snapshots(includeMetadataChanges: true).listen((snap) {
+      // Do not treat an empty local cache as an authoritative deletion. Wait
+      // for the server-backed snapshot before replacing persisted local data.
+      if (snap.metadata.isFromCache) return;
       final products = snap.docs.map((d) {
         final data = d.data() as Map<String, dynamic>;
         data['id'] = d.id;
@@ -191,7 +203,10 @@ class CloudSyncService extends ChangeNotifier {
 
     // Listen to Tasks
     _tasksSub?.cancel();
-    _tasksSub = _tasksCol?.snapshots().listen((snap) {
+    _tasksSub = _tasksCol?.snapshots(includeMetadataChanges: true).listen((snap) {
+      // Do not treat an empty local cache as an authoritative deletion. Wait
+      // for the server-backed snapshot before replacing persisted local data.
+      if (snap.metadata.isFromCache) return;
       final tasks = snap.docs.map((d) {
         final data = d.data() as Map<String, dynamic>;
         data['id'] = d.id;
@@ -203,7 +218,10 @@ class CloudSyncService extends ChangeNotifier {
 
     // Listen to Events / Schedules
     _eventsSub?.cancel();
-    _eventsSub = _eventsCol?.snapshots().listen((snap) {
+    _eventsSub = _eventsCol?.snapshots(includeMetadataChanges: true).listen((snap) {
+      // Do not treat an empty local cache as an authoritative deletion. Wait
+      // for the server-backed snapshot before replacing persisted local data.
+      if (snap.metadata.isFromCache) return;
       final events = snap.docs.map((d) {
         final data = d.data() as Map<String, dynamic>;
         data['id'] = d.id;
@@ -215,7 +233,10 @@ class CloudSyncService extends ChangeNotifier {
 
     // Listen to Projects
     _projectsSub?.cancel();
-    _projectsSub = _projectsCol?.snapshots().listen((snap) {
+    _projectsSub = _projectsCol?.snapshots(includeMetadataChanges: true).listen((snap) {
+      // Do not treat an empty local cache as an authoritative deletion. Wait
+      // for the server-backed snapshot before replacing persisted local data.
+      if (snap.metadata.isFromCache) return;
       final projects = snap.docs.map((d) {
         final data = d.data() as Map<String, dynamic>;
         data['id'] = d.id;
@@ -227,7 +248,10 @@ class CloudSyncService extends ChangeNotifier {
 
     // Listen to Settings & Next Quote Number
     _settingsSub?.cancel();
-    _settingsSub = _settingsDoc?.snapshots().listen((snap) {
+    _settingsSub = _settingsDoc?.snapshots(includeMetadataChanges: true).listen((snap) {
+      // Do not treat an empty local cache as an authoritative deletion. Wait
+      // for the server-backed snapshot before replacing persisted local data.
+      if (snap.metadata.isFromCache) return;
       _recordCount('settings', snap.exists ? 1 : 0);
       if (snap.exists) {
         final data = snap.data() as Map<String, dynamic>? ?? {};
@@ -238,7 +262,10 @@ class CloudSyncService extends ChangeNotifier {
     // Listen to Workers
     if (onWorkersUpdated != null) {
       _workersSub?.cancel();
-      _workersSub = _workersCol?.snapshots().listen((snap) {
+      _workersSub = _workersCol?.snapshots(includeMetadataChanges: true).listen((snap) {
+      // Do not treat an empty local cache as an authoritative deletion. Wait
+      // for the server-backed snapshot before replacing persisted local data.
+      if (snap.metadata.isFromCache) return;
         final workers = snap.docs.map((d) {
           final data = d.data() as Map<String, dynamic>;
           data['id'] = d.id;
