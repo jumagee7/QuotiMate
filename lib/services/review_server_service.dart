@@ -3,6 +3,7 @@
 
 import 'dart:async';
 import 'dart:convert';
+import 'dart:typed_data';
 import 'dart:io';
 import 'package:flutter/foundation.dart';
 import '../app_state.dart';
@@ -100,8 +101,17 @@ class ReviewServerService {
   Future<void> _handleRequest(HttpRequest request) async {
     final res = request.response;
 
-    // Apply CORS headers to all responses
-    res.headers.set('Access-Control-Allow-Origin', '*');
+    // The review page is served by this same LAN origin. Do not expose the
+    // signing endpoint to arbitrary browser origins.
+    final allowedOrigin = 'http://$_localIp:$_port';
+    final requestOrigin = request.headers.value('origin');
+    if (requestOrigin != null && requestOrigin != allowedOrigin) {
+      res.statusCode = HttpStatus.forbidden;
+      await res.close();
+      return;
+    }
+    res.headers.set('Access-Control-Allow-Origin', allowedOrigin);
+    res.headers.set('Vary', 'Origin');
     res.headers.set('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
     res.headers.set('Access-Control-Allow-Headers', 'Content-Type');
 
@@ -141,6 +151,12 @@ class ReviewServerService {
     final id = request.uri.queryParameters['id'] ?? '';
     final reqToken = request.uri.queryParameters['token'] ?? '';
     final serverUrl = 'http://$_localIp:$_port';
+    if (type != 'quote' && type != 'quotation' && type != 'invoice') {
+      res.statusCode = HttpStatus.badRequest;
+      res.write('Unsupported document type.');
+      await res.close();
+      return;
+    }
 
     if (type == 'invoice') {
       final invoice = _appState!.invoices.where((i) => i.id == id).firstOrNull;
@@ -156,9 +172,10 @@ class ReviewServerService {
       final alreadySigned = (invoice.signatureData ?? '').isNotEmpty;
       final expiry = invoice.shareTokenExpiry;
       final expired = expiry != null && DateTime.now().isAfter(expiry);
-      final tokenMismatch = (invoice.shareToken != null && invoice.shareToken!.isNotEmpty) &&
+      final tokenMismatch = invoice.shareToken == null ||
+          invoice.shareToken!.isEmpty || reqToken.isEmpty ||
           reqToken != invoice.shareToken;
-      if (!alreadySigned && (expired || tokenMismatch)) {
+      if (tokenMismatch || (!alreadySigned && expired)) {
         res.statusCode = HttpStatus.gone;
         res.headers.contentType = ContentType('text', 'html', charset: 'utf-8');
         res.write(_expiredHtml(
@@ -195,9 +212,10 @@ class ReviewServerService {
     final alreadySigned = (quote.signatureData ?? '').isNotEmpty;
     final expiry = quote.shareTokenExpiry;
     final expired = expiry != null && DateTime.now().isAfter(expiry);
-    final tokenMismatch = (quote.shareToken != null && quote.shareToken!.isNotEmpty) &&
+    final tokenMismatch = quote.shareToken == null ||
+        quote.shareToken!.isEmpty || reqToken.isEmpty ||
         reqToken != quote.shareToken;
-    if (!alreadySigned && (expired || tokenMismatch)) {
+    if (tokenMismatch || (!alreadySigned && expired)) {
       res.statusCode = HttpStatus.gone;
       res.headers.contentType = ContentType('text', 'html', charset: 'utf-8');
       res.write(_expiredHtml(
@@ -228,14 +246,52 @@ class ReviewServerService {
     }
 
     try {
-      final bodyStr = await utf8.decoder.bind(request).join();
-      final data = jsonDecode(bodyStr) as Map<String, dynamic>;
+      const maxBodyBytes = 2 * 1024 * 1024;
+      if (request.contentLength > maxBodyBytes) {
+        res.statusCode = HttpStatus.requestEntityTooLarge;
+        res.headers.contentType = ContentType.json;
+        res.write(jsonEncode({'error': 'Signature request is too large.'}));
+        await res.close();
+        return;
+      }
+      final bodyBytes = BytesBuilder(copy: false);
+      var receivedBytes = 0;
+      await for (final chunk in request) {
+        receivedBytes += chunk.length;
+        if (receivedBytes > maxBodyBytes) {
+          res.statusCode = HttpStatus.requestEntityTooLarge;
+          res.headers.contentType = ContentType.json;
+          res.write(jsonEncode({'error': 'Signature request is too large.'}));
+          await res.close();
+          return;
+        }
+        bodyBytes.add(chunk);
+      }
+      final bodyStr = utf8.decode(bodyBytes.takeBytes());
+      final decoded = jsonDecode(bodyStr);
+      if (decoded is! Map<String, dynamic>) {
+        res.statusCode = HttpStatus.badRequest;
+        res.headers.contentType = ContentType.json;
+        res.write(jsonEncode({'error': 'Invalid request body.'}));
+        await res.close();
+        return;
+      }
+      final data = decoded;
 
       final docId = data['docId'] as String? ?? '';
       final docType = data['docType'] as String? ?? 'Quotation';
       final sigBase64 = data['signatureData'] as String? ?? '';
       final signedAtStr = data['signedAt'] as String?;
-      final signedAt = signedAtStr != null ? DateTime.tryParse(signedAtStr) : DateTime.now();
+      final signedAt = signedAtStr == null
+          ? DateTime.now()
+          : DateTime.tryParse(signedAtStr);
+      if (signedAt == null) {
+        res.statusCode = HttpStatus.badRequest;
+        res.headers.contentType = ContentType.json;
+        res.write(jsonEncode({'error': 'Invalid signing timestamp.'}));
+        await res.close();
+        return;
+      }
 
       String? text(String key) {
         final v = data[key];
@@ -257,9 +313,11 @@ class ReviewServerService {
         return;
       }
 
-      // Verify optional client-computed SHA-256 signature hash if supplied.
+      // The browser client always submits a SHA-256 digest of the decoded PNG.
+      // Requiring it prevents unverifiable payloads from being accepted.
       final submittedHash = text('signatureHash');
-      if (submittedHash != null &&
+      if (submittedHash == null ||
+          !RegExp(r'^[a-fA-F0-9]{64}$').hasMatch(submittedHash) ||
           !AppState.verifySignatureHash(sigBase64, submittedHash)) {
         res.statusCode = HttpStatus.badRequest;
         res.headers.contentType = ContentType.json;
@@ -267,9 +325,52 @@ class ReviewServerService {
         await res.close();
         return;
       }
-
-      final isInvoice = docType.toLowerCase() == 'invoice';
+      try {
+        final rawSignature = sigBase64.contains(',')
+            ? sigBase64.substring(sigBase64.indexOf(',') + 1)
+            : sigBase64;
+        final signatureBytes = base64Decode(rawSignature);
+        if (signatureBytes.length < 8 ||
+            signatureBytes[0] != 0x89 ||
+            signatureBytes[1] != 0x50 ||
+            signatureBytes[2] != 0x4E ||
+            signatureBytes[3] != 0x47) {
+          throw const FormatException('Signature is not a PNG image.');
+        }
+      } catch (_) {
+        res.statusCode = HttpStatus.badRequest;
+        res.headers.contentType = ContentType.json;
+        res.write(jsonEncode({'error': 'Invalid signature image.'}));
+        await res.close();
+        return;
+      }
+      final normalizedType = docType.toLowerCase();
+      if (normalizedType != 'invoice' && normalizedType != 'quotation') {
+        res.statusCode = HttpStatus.badRequest;
+        res.headers.contentType = ContentType.json;
+        res.write(jsonEncode({'error': 'Unsupported document type.'}));
+        await res.close();
+        return;
+      }
+      final isInvoice = normalizedType == 'invoice';
       final submittedToken = text('shareToken') ?? '';
+      final exists = isInvoice
+          ? _appState!.invoices.any((i) => i.id == docId)
+          : _appState!.quotes.any((q) => q.id == docId);
+      if (!exists) {
+        res.statusCode = HttpStatus.notFound;
+        res.headers.contentType = ContentType.json;
+        res.write(jsonEncode({'error': 'Document not found.'}));
+        await res.close();
+        return;
+      }
+      if (submittedToken.isEmpty) {
+        res.statusCode = HttpStatus.forbidden;
+        res.headers.contentType = ContentType.json;
+        res.write(jsonEncode({'error': 'A valid review token is required.'}));
+        await res.close();
+        return;
+      }
 
       // Block submissions against expired, superseded-token, or already-signed links
       if (isInvoice) {
@@ -277,8 +378,8 @@ class ReviewServerService {
         if (inv != null) {
           final alreadySigned = (inv.signatureData ?? '').isNotEmpty;
           final expiry = inv.shareTokenExpiry;
-          final tokenMismatch = (inv.shareToken != null && inv.shareToken!.isNotEmpty) &&
-              submittedToken != inv.shareToken;
+          final tokenMismatch = inv.shareToken == null ||
+              inv.shareToken!.isEmpty || submittedToken != inv.shareToken;
           if (alreadySigned || tokenMismatch || (expiry != null && DateTime.now().isAfter(expiry))) {
             res.statusCode = HttpStatus.gone;
             res.headers.contentType = ContentType.json;
@@ -292,8 +393,8 @@ class ReviewServerService {
         if (q != null) {
           final alreadySigned = (q.signatureData ?? '').isNotEmpty;
           final expiry = q.shareTokenExpiry;
-          final tokenMismatch = (q.shareToken != null && q.shareToken!.isNotEmpty) &&
-              submittedToken != q.shareToken;
+          final tokenMismatch = q.shareToken == null ||
+              q.shareToken!.isEmpty || submittedToken != q.shareToken;
           if (alreadySigned || tokenMismatch || (expiry != null && DateTime.now().isAfter(expiry))) {
             res.statusCode = HttpStatus.gone;
             res.headers.contentType = ContentType.json;
@@ -303,10 +404,6 @@ class ReviewServerService {
           }
         }
       }
-      final exists = isInvoice
-          ? _appState!.invoices.any((i) => i.id == docId)
-          : _appState!.quotes.any((q) => q.id == docId);
-
       if (exists) {
         final String clientName;
         if (isInvoice) {
@@ -319,8 +416,6 @@ class ReviewServerService {
               _appState!.quotes.firstWhere((q) => q.id == docId).clientName;
         }
         _appState!.announceSignatureApplied(clientName, docId, meta);
-      } else {
-        debugPrint('Sign API: $docType #$docId not found in this app instance.');
       }
 
       final who = meta.signerName ?? 'Client';
@@ -364,6 +459,13 @@ class ReviewServerService {
     }
   }
 
+  static String _htmlEscape(String value) => value
+      .replaceAll('&', '&amp;')
+      .replaceAll('<', '&lt;')
+      .replaceAll('>', '&gt;')
+      .replaceAll('"', '&quot;')
+      .replaceAll("'", '&#39;');
+
   /// A clean "expired / already signed" page shown instead of the signing pad.
   static String _expiredHtml({
     required String docType,
@@ -374,12 +476,16 @@ class ReviewServerService {
     DateTime? signedAt,
   }) {
     final title = alreadySigned ? '✅ Already Signed' : '⏰ Link Expired';
+    final safeType = _htmlEscape(docType);
+    final safeId = _htmlEscape(docId);
+    final safeCompany = _htmlEscape(companyName);
+    final safeSigner = _htmlEscape(signerName ?? '');
     final detail = alreadySigned
-        ? 'This $docType was already signed${signerName != null && signerName.isNotEmpty ? ' by <strong>$signerName</strong>' : ''}${signedAt != null ? ' on ${signedAt.toLocal().toString().substring(0, 16)}' : ''}. No further signatures are accepted.'
-        : 'This review link has expired. Please contact $companyName for a fresh link.';
+        ? 'This $safeType was already signed${safeSigner.isNotEmpty ? ' by <strong>$safeSigner</strong>' : ''}${signedAt != null ? ' on ${signedAt.toLocal().toString().substring(0, 16)}' : ''}. No further signatures are accepted.'
+        : 'This review link has expired. Please contact $safeCompany for a fresh link.';
     return '''<!DOCTYPE html><html lang="en"><head>
 <meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>$title — $docType $docId</title>
+<title>$title — $safeType $safeId</title>
 <style>body{font-family:sans-serif;background:#0f172a;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;}
 .card{background:#fff;border-radius:16px;padding:40px 32px;max-width:460px;text-align:center;box-shadow:0 10px 40px rgba(0,0,0,.3);}
 h1{font-size:48px;margin:0 0 12px}h2{color:#1E2733;font-size:22px;margin:0 0 16px}
@@ -390,7 +496,7 @@ p{color:#475569;line-height:1.6;font-size:15px}
 <h1>${alreadySigned ? '✅' : '⏰'}</h1>
 <h2>$title</h2>
 <p>$detail</p>
-<p style="font-size:13px;color:#94a3b8;margin-top:12px">$docType #$docId &bull; $companyName</p>
+<p style="font-size:13px;color:#94a3b8;margin-top:12px">$safeType #$safeId &bull; $safeCompany</p>
 <span class="badge ${alreadySigned ? 'signed' : 'expired'}">${alreadySigned ? 'Signed & Sealed' : 'Link Expired'}</span>
 </div></body></html>''';
   }

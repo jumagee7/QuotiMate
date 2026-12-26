@@ -442,7 +442,9 @@ class NotificationService {
 
     // Battery optimisation status — the #1 silent killer of background alarms
     // on OEM devices (Samsung, Huawei, Xiaomi, Oppo, Vivo).
-    bool batteryExcluded = true;
+    // Unknown is not the same as unrestricted. Report a blocker if the
+    // platform probe fails instead of displaying a false healthy state.
+    var batteryExcluded = false;
     try {
       batteryExcluded = await isIgnoringBatteryOptimizations();
     } catch (_) {}
@@ -457,17 +459,17 @@ class NotificationService {
     // A channel the user muted, lowered to silent, or stripped of sound keeps
     // accepting posts while dropping the sound/heads-up. Android freezes those
     // choices, so the app can only report them.
-    var alarmChannelActive = true;
-    var reminderChannelActive = true;
+    var alarmChannelActive = false;
+    var reminderChannelActive = false;
     try {
       final channels = await android.getNotificationChannels();
       final alarm = channels?.where((c) => c.id == _alarmChannelId).firstOrNull;
       final reminder = channels?.where((c) => c.id == _reminderChannelId).firstOrNull;
-      alarmChannelActive = alarm == null ||
-          (alarm.importance.value >= Importance.high.value && alarm.playSound);
-      reminderChannelActive = reminder == null ||
-          (reminder.importance.value >= Importance.defaultImportance.value &&
-              reminder.playSound);
+      alarmChannelActive = alarm != null &&
+          alarm.importance.value >= Importance.high.value && alarm.playSound;
+      reminderChannelActive = reminder != null &&
+          reminder.importance.value >= Importance.defaultImportance.value &&
+          reminder.playSound;
     } catch (_) {}
 
     // Total silence mutes alarms too; priority-only and alarms-only leave them
@@ -1078,35 +1080,49 @@ class NotificationService {
     bool alarm = false,
     bool buzz = true,
   }) async {
-    await cancelReminder(id);
+    await init();
+    if (!_isSupported || !_initialized) {
+      return ArmResult(ArmStatus.unsupported, detail: _initError);
+    }
     final results = <ArmResult>[];
+    final now = DateTime.now();
 
     if (leadMinutes > 0) {
       final leadTime = dueDate.subtract(Duration(minutes: leadMinutes));
-      results.add(await _scheduleSingleReminder(
-        id: id,
-        suffix: '_before',
-        title: 'Task due in $leadMinutes minutes',
-        body: '$title is due at ${_formatTime(dueDate)}',
-        scheduledTime: leadTime,
-        payload: 'task:$id',
-        // Only the due-time hit rings as an alarm; the lead stays a quiet reminder.
-        alarm: false,
-        buzz: buzz,
-      ));
+      if (leadTime.isAfter(now)) {
+        results.add(await _scheduleSingleReminder(
+          id: id,
+          suffix: '_before',
+          title: 'Task due in $leadMinutes minutes',
+          body: '$title is due at ${_formatTime(dueDate)}',
+          scheduledTime: leadTime,
+          payload: 'task:$id',
+          // Only the due-time hit rings as an alarm; the lead stays a quiet reminder.
+          alarm: false,
+          buzz: buzz,
+        ));
+      } else {
+        await _cancelReminderSuffix(id, '_before');
+      }
+    } else {
+      await _cancelReminderSuffix(id, '_before');
     }
 
-    results.add(await _scheduleSingleReminder(
-      id: id,
-      suffix: '_start',
-      title: 'Task Due',
-      body: body.trim().isEmpty ? title : '$title — ${body.trim()}',
-      scheduledTime: dueDate,
-      payload: 'task:$id',
-      alarm: alarm,
-      buzz: buzz,
-    ));
-
+    if (dueDate.isAfter(now)) {
+      results.add(await _scheduleSingleReminder(
+        id: id,
+        suffix: '_start',
+        title: 'Task Due',
+        body: body.trim().isEmpty ? title : '$title — ${body.trim()}',
+        scheduledTime: dueDate,
+        payload: 'task:$id',
+        alarm: alarm,
+        buzz: buzz,
+      ));
+    } else {
+      await _cancelReminderSuffix(id, '_start');
+      results.add(const ArmResult(ArmStatus.past));
+    }
     return _combine(results);
   }
 
@@ -1137,9 +1153,8 @@ class NotificationService {
     if (!_initialized) await init();
     if (!_isSupported) return const ArmResult(ArmStatus.unsupported);
 
-    // Re-arming with a shorter lead must not leave the previous 'before' alarm.
-    await cancelReminder(id);
-
+    // Re-schedule in place using stable IDs. Keep a previously queued alarm
+    // if Android refuses the replacement instead of cancelling it first.
     final results = <ArmResult>[];
     final now = DateTime.now();
 
@@ -1154,6 +1169,8 @@ class NotificationService {
         scheduledTime: dayStart,
         payload: 'event:$id',
       ));
+    } else {
+      await _cancelReminderSuffix(id, '_day');
     }
 
     // 2. Notification when the event is about to start (X minutes before)
@@ -1167,19 +1184,26 @@ class NotificationService {
         scheduledTime: beforeStart,
         payload: 'event:$id',
       ));
+    } else {
+      await _cancelReminderSuffix(id, '_before');
     }
 
     // 3. Notification when the event starts — this is the alarm itself.
-    results.add(await _scheduleSingleReminder(
-      id: id,
-      suffix: '_start',
-      title: 'Event Starting Now',
-      body: '$title is starting now',
-      scheduledTime: startTime,
-      payload: 'event:$id',
-      alarm: alarm,
-      buzz: buzz,
-    ));
+    if (startTime.isAfter(now)) {
+      results.add(await _scheduleSingleReminder(
+        id: id,
+        suffix: '_start',
+        title: 'Event Starting Now',
+        body: '$title is starting now',
+        scheduledTime: startTime,
+        payload: 'event:$id',
+        alarm: alarm,
+        buzz: buzz,
+      ));
+    } else {
+      await _cancelReminderSuffix(id, '_start');
+      results.add(const ArmResult(ArmStatus.past));
+    }
 
     return _combine(results);
   }
@@ -1280,15 +1304,19 @@ class NotificationService {
     return '${dt.hour.toString().padLeft(2, '0')}:${dt.minute.toString().padLeft(2, '0')}';
   }
 
+  Future<void> _cancelReminderSuffix(String id, String suffix) async {
+    if (!_initialized || !_isSupported) return;
+    try {
+      await _localNotifications.cancel(id: _generateId(id, suffix: suffix));
+    } catch (e) {
+      debugPrint('cancel($id$suffix) failed: $e');
+    }
+  }
+
   Future<void> cancelReminder(String id) async {
     if (!_initialized || !_isSupported) return;
-    // Never let a cancel failure abort the re-arm that follows it.
     for (final suffix in const ['_day', '_before', '_start']) {
-      try {
-        await _localNotifications.cancel(id: _generateId(id, suffix: suffix));
-      } catch (e) {
-        debugPrint('cancel($id$suffix) failed: $e');
-      }
+      await _cancelReminderSuffix(id, suffix);
     }
   }
 

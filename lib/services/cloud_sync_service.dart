@@ -143,7 +143,10 @@ class CloudSyncService extends ChangeNotifier {
 
     // Listen to Quotes
     _quotesSub?.cancel();
-    _quotesSub = _quotesCol?.snapshots().listen((snap) {
+    _quotesSub = _quotesCol?.snapshots(includeMetadataChanges: true).listen((snap) {
+      // Do not treat an empty local cache as an authoritative deletion. Wait
+      // for the server-backed snapshot before replacing persisted local data.
+      if (snap.metadata.isFromCache) return;
       final quotes = snap.docs.map((d) {
         final data = d.data() as Map<String, dynamic>;
         data['id'] = d.id;
@@ -155,7 +158,10 @@ class CloudSyncService extends ChangeNotifier {
 
     // Listen to Invoices
     _invoicesSub?.cancel();
-    _invoicesSub = _invoicesCol?.snapshots().listen((snap) {
+    _invoicesSub = _invoicesCol?.snapshots(includeMetadataChanges: true).listen((snap) {
+      // Do not treat an empty local cache as an authoritative deletion. Wait
+      // for the server-backed snapshot before replacing persisted local data.
+      if (snap.metadata.isFromCache) return;
       final invoices = snap.docs.map((d) {
         final data = d.data() as Map<String, dynamic>;
         data['id'] = d.id;
@@ -167,7 +173,10 @@ class CloudSyncService extends ChangeNotifier {
 
     // Listen to Clients
     _clientsSub?.cancel();
-    _clientsSub = _clientsCol?.snapshots().listen((snap) {
+    _clientsSub = _clientsCol?.snapshots(includeMetadataChanges: true).listen((snap) {
+      // Do not treat an empty local cache as an authoritative deletion. Wait
+      // for the server-backed snapshot before replacing persisted local data.
+      if (snap.metadata.isFromCache) return;
       final clients = snap.docs.map((d) {
         final data = d.data() as Map<String, dynamic>;
         data['id'] = d.id;
@@ -179,7 +188,10 @@ class CloudSyncService extends ChangeNotifier {
 
     // Listen to Products
     _productsSub?.cancel();
-    _productsSub = _productsCol?.snapshots().listen((snap) {
+    _productsSub = _productsCol?.snapshots(includeMetadataChanges: true).listen((snap) {
+      // Do not treat an empty local cache as an authoritative deletion. Wait
+      // for the server-backed snapshot before replacing persisted local data.
+      if (snap.metadata.isFromCache) return;
       final products = snap.docs.map((d) {
         final data = d.data() as Map<String, dynamic>;
         data['id'] = d.id;
@@ -191,7 +203,10 @@ class CloudSyncService extends ChangeNotifier {
 
     // Listen to Tasks
     _tasksSub?.cancel();
-    _tasksSub = _tasksCol?.snapshots().listen((snap) {
+    _tasksSub = _tasksCol?.snapshots(includeMetadataChanges: true).listen((snap) {
+      // Do not treat an empty local cache as an authoritative deletion. Wait
+      // for the server-backed snapshot before replacing persisted local data.
+      if (snap.metadata.isFromCache) return;
       final tasks = snap.docs.map((d) {
         final data = d.data() as Map<String, dynamic>;
         data['id'] = d.id;
@@ -203,7 +218,10 @@ class CloudSyncService extends ChangeNotifier {
 
     // Listen to Events / Schedules
     _eventsSub?.cancel();
-    _eventsSub = _eventsCol?.snapshots().listen((snap) {
+    _eventsSub = _eventsCol?.snapshots(includeMetadataChanges: true).listen((snap) {
+      // Do not treat an empty local cache as an authoritative deletion. Wait
+      // for the server-backed snapshot before replacing persisted local data.
+      if (snap.metadata.isFromCache) return;
       final events = snap.docs.map((d) {
         final data = d.data() as Map<String, dynamic>;
         data['id'] = d.id;
@@ -215,7 +233,10 @@ class CloudSyncService extends ChangeNotifier {
 
     // Listen to Projects
     _projectsSub?.cancel();
-    _projectsSub = _projectsCol?.snapshots().listen((snap) {
+    _projectsSub = _projectsCol?.snapshots(includeMetadataChanges: true).listen((snap) {
+      // Do not treat an empty local cache as an authoritative deletion. Wait
+      // for the server-backed snapshot before replacing persisted local data.
+      if (snap.metadata.isFromCache) return;
       final projects = snap.docs.map((d) {
         final data = d.data() as Map<String, dynamic>;
         data['id'] = d.id;
@@ -227,7 +248,10 @@ class CloudSyncService extends ChangeNotifier {
 
     // Listen to Settings & Next Quote Number
     _settingsSub?.cancel();
-    _settingsSub = _settingsDoc?.snapshots().listen((snap) {
+    _settingsSub = _settingsDoc?.snapshots(includeMetadataChanges: true).listen((snap) {
+      // Do not treat an empty local cache as an authoritative deletion. Wait
+      // for the server-backed snapshot before replacing persisted local data.
+      if (snap.metadata.isFromCache) return;
       _recordCount('settings', snap.exists ? 1 : 0);
       if (snap.exists) {
         final data = snap.data() as Map<String, dynamic>? ?? {};
@@ -238,7 +262,10 @@ class CloudSyncService extends ChangeNotifier {
     // Listen to Workers
     if (onWorkersUpdated != null) {
       _workersSub?.cancel();
-      _workersSub = _workersCol?.snapshots().listen((snap) {
+      _workersSub = _workersCol?.snapshots(includeMetadataChanges: true).listen((snap) {
+      // Do not treat an empty local cache as an authoritative deletion. Wait
+      // for the server-backed snapshot before replacing persisted local data.
+      if (snap.metadata.isFromCache) return;
         final workers = snap.docs.map((d) {
           final data = d.data() as Map<String, dynamic>;
           data['id'] = d.id;
@@ -247,6 +274,66 @@ class CloudSyncService extends ChangeNotifier {
         _recordCount('workers', workers.length);
         onWorkersUpdated(workers);
       }, onError: (e) => _recordError('workers', e, onSyncError: onSyncError));
+    }
+  }
+
+  /// First-login migration for local/guest data. Existing cloud documents win;
+  /// only missing IDs are uploaded, so a new device can preserve its local
+  /// work without overwriting records already stored in the workspace.
+  Future<void> migrateLocalDataToCloud({
+    required List<Quote> quotes,
+    required List<Invoice> invoices,
+    required List<Client> clients,
+    required List<Product> products,
+    required List<AppTask> tasks,
+    required List<AppEvent> events,
+    required List<Project> projects,
+    required List<Worker> workers,
+    required Map<String, dynamic> settings,
+  }) async {
+    if (!_firebaseAvailable || FirebaseAuth.instance.currentUser == null) {
+      throw StateError('A live Firebase session is required for local-data migration.');
+    }
+
+    Future<void> uploadMissing<T>(
+      CollectionReference? collection,
+      List<T> records,
+      String Function(T) idOf,
+      Map<String, dynamic> Function(T) encode,
+    ) async {
+      if (collection == null || records.isEmpty) return;
+      final remote = await collection.get(
+        const GetOptions(source: Source.server),
+      );
+      final existingIds = remote.docs.map((doc) => doc.id).toSet();
+      final missing = records.where((record) => !existingIds.contains(idOf(record))).toList();
+      for (var offset = 0; offset < missing.length; offset += 450) {
+        final batch = FirebaseFirestore.instance.batch();
+        final end = (offset + 450 < missing.length) ? offset + 450 : missing.length;
+        for (final record in missing.sublist(offset, end)) {
+          batch.set(collection.doc(idOf(record)), encode(record));
+        }
+        await batch.commit();
+      }
+    }
+
+    await uploadMissing<Quote>(_quotesCol, quotes, (v) => v.id, (v) => v.toJson());
+    await uploadMissing<Invoice>(_invoicesCol, invoices, (v) => v.id, (v) => v.toJson());
+    await uploadMissing<Client>(_clientsCol, clients, (v) => v.id, (v) => v.toJson());
+    await uploadMissing<Product>(_productsCol, products, (v) => v.id, (v) => v.toJson());
+    await uploadMissing<AppTask>(_tasksCol, tasks, (v) => v.id, (v) => v.toJson());
+    await uploadMissing<AppEvent>(_eventsCol, events, (v) => v.id, (v) => v.toJson());
+    await uploadMissing<Project>(_projectsCol, projects, (v) => v.id, (v) => v.toJson());
+    await uploadMissing<Worker>(_workersCol, workers, (v) => v.id, (v) => v.toJson());
+
+    final settingsRef = _settingsDoc;
+    if (settingsRef != null) {
+      final remoteSettings = await settingsRef.get(
+        const GetOptions(source: Source.server),
+      );
+      if (!remoteSettings.exists) {
+        await settingsRef.set(settings);
+      }
     }
   }
 

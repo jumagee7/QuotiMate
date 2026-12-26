@@ -198,9 +198,57 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
       return;
     }
     if (_syncingForUid == uid) return;
+
+    // A first sign-in may be upgrading a local/guest workspace. Migrate its
+    // records before applying authoritative server snapshots, otherwise an
+    // initially empty cloud collection could erase local-only work.
+    final prefs = await SharedPreferences.getInstance();
+    final migrationKey = 'qm_cloud_migrated_$uid';
+    if (!(prefs.getBool(migrationKey) ?? false)) {
+      try {
+        await CloudSyncService().migrateLocalDataToCloud(
+          quotes: _quotes,
+          invoices: _invoices,
+          clients: _clients,
+          products: _products,
+          tasks: _tasks,
+          events: _events,
+          projects: _projects,
+          workers: _workers,
+          settings: {
+            'companyName': companyName,
+            'companyPhone': companyPhone,
+            'companyEmail': companyEmail,
+            'companyAddress': companyAddress,
+            'companyKraPin': companyKraPin,
+            'preparedBy': preparedBy,
+            'defaultExpiryDays': defaultExpiryDays,
+            'currency': currency,
+            'pdfTemplate': pdfTemplate,
+            'defaultVatPercent': defaultVatPercent,
+            'defaultPaymentTerms': defaultPaymentTerms,
+            'defaultNotes': defaultNotes,
+            'notificationsEnabled': notificationsEnabled,
+            'alarmBuzzEnabled': alarmBuzzEnabled,
+            'nextQuoteNumber': nextQuoteNumber,
+          },
+        );
+        await prefs.setBool(migrationKey, true);
+      } catch (e) {
+        debugPrint('Local workspace migration failed; cloud listeners remain paused: $e');
+        showToast(
+          'Local data was kept on this device. Cloud sync could not finish the first-time migration.',
+          color: const Color(0xFFB71C1C),
+          duration: const Duration(seconds: 6),
+        );
+        return;
+      }
+    }
+
     _syncingForUid = uid;
-    _startCloudSyncListeners();
+    // Keep the catalogue backfill for products added after the first migration.
     await _uploadProductsToCloud();
+    _startCloudSyncListeners();
   }
 
   void _startCloudSyncListeners() {
@@ -208,42 +256,40 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
     CloudSyncService().startListening(
       onQuotesUpdated: (cloudQuotes) {
         _checkAndNotifyReconnect();
-        if (cloudQuotes.isNotEmpty) {
-          for (final q in cloudQuotes) {
-            _rejectIfTamperedQuote(q);
-          }
-          _quotes.clear();
-          _quotes.addAll(cloudQuotes);
-          _save();
-          notifyListeners();
+        for (final q in cloudQuotes) {
+          _rejectIfTamperedQuote(q);
         }
+        // A successful server snapshot is authoritative, including an empty
+        // collection (which means the last remote quotation was deleted).
+        _quotes
+          ..clear()
+          ..addAll(cloudQuotes);
+        _save();
+        notifyListeners();
       },
       onInvoicesUpdated: (cloudInvoices) {
-        if (cloudInvoices.isNotEmpty) {
-          for (final inv in cloudInvoices) {
-            _rejectIfTamperedInvoice(inv);
-          }
-          _invoices.clear();
-          _invoices.addAll(cloudInvoices);
-          _save();
-          notifyListeners();
+        for (final inv in cloudInvoices) {
+          _rejectIfTamperedInvoice(inv);
         }
+        _invoices
+          ..clear()
+          ..addAll(cloudInvoices);
+        _save();
+        notifyListeners();
       },
       onClientsUpdated: (cloudClients) {
-        if (cloudClients.isNotEmpty) {
-          _clients.clear();
-          _clients.addAll(cloudClients);
-          _save();
-          notifyListeners();
-        }
+        _clients
+          ..clear()
+          ..addAll(cloudClients);
+        _save();
+        notifyListeners();
       },
       onProductsUpdated: (cloudProducts) {
-        if (cloudProducts.isNotEmpty) {
-          _products.clear();
-          _products.addAll(cloudProducts);
-          _save();
-          notifyListeners();
-        }
+        _products
+          ..clear()
+          ..addAll(cloudProducts);
+        _save();
+        notifyListeners();
         // Toast feedback on the first retrieval snapshot of this session
         if (!_productsRetrievalToastShown) {
           _productsRetrievalToastShown = true;
@@ -256,39 +302,52 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
         }
       },
       onTasksUpdated: (cloudTasks) {
-        if (cloudTasks.isNotEmpty) {
-          _tasks.clear();
-          _tasks.addAll(cloudTasks);
-          _save();
-          _rescheduleAllNotifications();
-          notifyListeners();
+        final incomingIds = cloudTasks.map((task) => task.id).toSet();
+        for (final oldTask in _tasks) {
+          if (!incomingIds.contains(oldTask.id)) {
+            unawaited(NotificationService().cancelReminder(oldTask.id));
+          }
         }
+        for (final task in cloudTasks) {
+          if (task.status == TaskStatus.done) {
+            unawaited(NotificationService().cancelReminder(task.id));
+          }
+        }
+        _tasks
+          ..clear()
+          ..addAll(cloudTasks);
+        _save();
+        unawaited(_rescheduleAllNotifications());
+        notifyListeners();
       },
       onEventsUpdated: (cloudEvents) {
-        if (cloudEvents.isNotEmpty) {
-          _events.clear();
-          _events.addAll(cloudEvents);
-          _save();
-          _rescheduleAllNotifications();
-          notifyListeners();
+        final incomingIds = cloudEvents.map((event) => event.id).toSet();
+        for (final oldEvent in _events) {
+          if (!incomingIds.contains(oldEvent.id)) {
+            unawaited(NotificationService().cancelReminder(oldEvent.id));
+          }
         }
+        _events
+          ..clear()
+          ..addAll(cloudEvents);
+        _save();
+        unawaited(_rescheduleAllNotifications());
+        notifyListeners();
       },
       onProjectsUpdated: (cloudProjects) {
-        if (cloudProjects.isNotEmpty) {
-          _projects.clear();
-          _projects.addAll(cloudProjects);
-          _backfillProjectNumbers();
-          _save();
-          notifyListeners();
-        }
+        _projects
+          ..clear()
+          ..addAll(cloudProjects);
+        _backfillProjectNumbers();
+        _save();
+        notifyListeners();
       },
       onWorkersUpdated: (cloudWorkers) {
-        if (cloudWorkers.isNotEmpty) {
-          _workers.clear();
-          _workers.addAll(cloudWorkers);
-          _save();
-          notifyListeners();
-        }
+        _workers
+          ..clear()
+          ..addAll(cloudWorkers);
+        _save();
+        notifyListeners();
       },
       onSettingsUpdated: (cloudSettings) {
         if (cloudSettings.isNotEmpty) {
@@ -390,7 +449,10 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
     // cancelAll() here would delete alerts for any item whose re-arm failed,
     // which silently removed working reminders at startup.
     for (final t in _tasks) {
-      if (t.status == TaskStatus.done) continue;
+      if (t.status == TaskStatus.done) {
+        await notifications.cancelReminder(t.id);
+        continue;
+      }
       if (active.contains(notifications.alertIdFor(t.id))) continue;
       final result = await notifications.scheduleTaskReminder(
         id: t.id,
@@ -925,6 +987,12 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
     // Do not cancel/re-arm on pause: AlarmManager already holds the alerts, and
     // a background re-arm can fail on OEM battery savers, wiping working alarms.
     if (state != AppLifecycleState.resumed) return;
+    final liveUid = AuthService().firebaseUid;
+    if (liveUid != null && _syncingForUid != liveUid) {
+      // Retry a first-login migration that previously paused because the
+      // device was offline; do not attach destructive listeners until it works.
+      unawaited(_handleAuthSession(liveUid));
+    }
     _checkScheduleStates();
     syncAwaitingSignatures();
     _rescheduleAllNotifications();
