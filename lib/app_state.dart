@@ -208,34 +208,33 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
     CloudSyncService().startListening(
       onQuotesUpdated: (cloudQuotes) {
         _checkAndNotifyReconnect();
-        if (cloudQuotes.isNotEmpty) {
-          for (final q in cloudQuotes) {
-            _rejectIfTamperedQuote(q);
-          }
-          _quotes.clear();
-          _quotes.addAll(cloudQuotes);
-          _save();
-          notifyListeners();
+        for (final q in cloudQuotes) {
+          _rejectIfTamperedQuote(q);
         }
+        // A successful server snapshot is authoritative, including an empty
+        // collection (which means the last remote quotation was deleted).
+        _quotes
+          ..clear()
+          ..addAll(cloudQuotes);
+        _save();
+        notifyListeners();
       },
       onInvoicesUpdated: (cloudInvoices) {
-        if (cloudInvoices.isNotEmpty) {
-          for (final inv in cloudInvoices) {
-            _rejectIfTamperedInvoice(inv);
-          }
-          _invoices.clear();
-          _invoices.addAll(cloudInvoices);
-          _save();
-          notifyListeners();
+        for (final inv in cloudInvoices) {
+          _rejectIfTamperedInvoice(inv);
         }
+        _invoices
+          ..clear()
+          ..addAll(cloudInvoices);
+        _save();
+        notifyListeners();
       },
       onClientsUpdated: (cloudClients) {
-        if (cloudClients.isNotEmpty) {
-          _clients.clear();
-          _clients.addAll(cloudClients);
-          _save();
-          notifyListeners();
-        }
+        _clients
+          ..clear()
+          ..addAll(cloudClients);
+        _save();
+        notifyListeners();
       },
       onProductsUpdated: (cloudProducts) {
         if (cloudProducts.isNotEmpty) {
@@ -256,39 +255,52 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
         }
       },
       onTasksUpdated: (cloudTasks) {
-        if (cloudTasks.isNotEmpty) {
-          _tasks.clear();
-          _tasks.addAll(cloudTasks);
-          _save();
-          _rescheduleAllNotifications();
-          notifyListeners();
+        final incomingIds = cloudTasks.map((task) => task.id).toSet();
+        for (final oldTask in _tasks) {
+          if (!incomingIds.contains(oldTask.id)) {
+            unawaited(NotificationService().cancelReminder(oldTask.id));
+          }
         }
+        for (final task in cloudTasks) {
+          if (task.status == TaskStatus.done) {
+            unawaited(NotificationService().cancelReminder(task.id));
+          }
+        }
+        _tasks
+          ..clear()
+          ..addAll(cloudTasks);
+        _save();
+        unawaited(_rescheduleAllNotifications());
+        notifyListeners();
       },
       onEventsUpdated: (cloudEvents) {
-        if (cloudEvents.isNotEmpty) {
-          _events.clear();
-          _events.addAll(cloudEvents);
-          _save();
-          _rescheduleAllNotifications();
-          notifyListeners();
+        final incomingIds = cloudEvents.map((event) => event.id).toSet();
+        for (final oldEvent in _events) {
+          if (!incomingIds.contains(oldEvent.id)) {
+            unawaited(NotificationService().cancelReminder(oldEvent.id));
+          }
         }
+        _events
+          ..clear()
+          ..addAll(cloudEvents);
+        _save();
+        unawaited(_rescheduleAllNotifications());
+        notifyListeners();
       },
       onProjectsUpdated: (cloudProjects) {
-        if (cloudProjects.isNotEmpty) {
-          _projects.clear();
-          _projects.addAll(cloudProjects);
-          _backfillProjectNumbers();
-          _save();
-          notifyListeners();
-        }
+        _projects
+          ..clear()
+          ..addAll(cloudProjects);
+        _backfillProjectNumbers();
+        _save();
+        notifyListeners();
       },
       onWorkersUpdated: (cloudWorkers) {
-        if (cloudWorkers.isNotEmpty) {
-          _workers.clear();
-          _workers.addAll(cloudWorkers);
-          _save();
-          notifyListeners();
-        }
+        _workers
+          ..clear()
+          ..addAll(cloudWorkers);
+        _save();
+        notifyListeners();
       },
       onSettingsUpdated: (cloudSettings) {
         if (cloudSettings.isNotEmpty) {
@@ -390,7 +402,10 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
     // cancelAll() here would delete alerts for any item whose re-arm failed,
     // which silently removed working reminders at startup.
     for (final t in _tasks) {
-      if (t.status == TaskStatus.done) continue;
+      if (t.status == TaskStatus.done) {
+        await notifications.cancelReminder(t.id);
+        continue;
+      }
       if (active.contains(notifications.alertIdFor(t.id))) continue;
       final result = await notifications.scheduleTaskReminder(
         id: t.id,
