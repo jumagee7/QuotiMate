@@ -987,6 +987,12 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
     // Do not cancel/re-arm on pause: AlarmManager already holds the alerts, and
     // a background re-arm can fail on OEM battery savers, wiping working alarms.
     if (state != AppLifecycleState.resumed) return;
+    final liveUid = AuthService().firebaseUid;
+    if (liveUid != null && _syncingForUid != liveUid) {
+      // Retry a first-login migration that previously paused because the
+      // device was offline; do not attach destructive listeners until it works.
+      unawaited(_handleAuthSession(liveUid));
+    }
     _checkScheduleStates();
     syncAwaitingSignatures();
     _rescheduleAllNotifications();
