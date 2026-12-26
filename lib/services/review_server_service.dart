@@ -275,7 +275,16 @@ class ReviewServerService {
       final docType = data['docType'] as String? ?? 'Quotation';
       final sigBase64 = data['signatureData'] as String? ?? '';
       final signedAtStr = data['signedAt'] as String?;
-      final signedAt = signedAtStr != null ? DateTime.tryParse(signedAtStr) : DateTime.now();
+      final signedAt = signedAtStr == null
+          ? DateTime.now()
+          : DateTime.tryParse(signedAtStr);
+      if (signedAt == null) {
+        res.statusCode = HttpStatus.badRequest;
+        res.headers.contentType = ContentType.json;
+        res.write(jsonEncode({'error': 'Invalid signing timestamp.'}));
+        await res.close();
+        return;
+      }
 
       String? text(String key) {
         final v = data[key];
@@ -297,13 +306,194 @@ class ReviewServerService {
         return;
       }
 
-      // Verify optional client-computed SHA-256 signature hash if supplied.
+      // The browser client always submits a SHA-256 digest of the decoded PNG.
+      // Requiring it prevents unsigned/unverifiable payloads from being accepted.
       final submittedHash = text('signatureHash');
-      if (submittedHash != null &&
+      if (submittedHash == null ||
+          !RegExp(r'^[a-fA-F0-9]{64}
+
+      final normalizedType = docType.toLowerCase();
+      if (normalizedType != 'invoice' && normalizedType != 'quotation') {
+        res.statusCode = HttpStatus.badRequest;
+        res.headers.contentType = ContentType.json;
+        res.write(jsonEncode({'error': 'Unsupported document type.'}));
+        await res.close();
+        return;
+      }
+      final isInvoice = normalizedType == 'invoice';
+      final submittedToken = text('shareToken') ?? '';
+      final exists = isInvoice
+          ? _appState!.invoices.any((i) => i.id == docId)
+          : _appState!.quotes.any((q) => q.id == docId);
+      if (!exists) {
+        res.statusCode = HttpStatus.notFound;
+        res.headers.contentType = ContentType.json;
+        res.write(jsonEncode({'error': 'Document not found.'}));
+        await res.close();
+        return;
+      }
+      if (submittedToken.isEmpty) {
+        res.statusCode = HttpStatus.forbidden;
+        res.headers.contentType = ContentType.json;
+        res.write(jsonEncode({'error': 'A valid review token is required.'}));
+        await res.close();
+        return;
+      }
+
+      // Block submissions against expired, superseded-token, or already-signed links
+      if (isInvoice) {
+        final inv = _appState!.invoices.where((i) => i.id == docId).firstOrNull;
+        if (inv != null) {
+          final alreadySigned = (inv.signatureData ?? '').isNotEmpty;
+          final expiry = inv.shareTokenExpiry;
+          final tokenMismatch = inv.shareToken == null ||
+              inv.shareToken!.isEmpty || submittedToken != inv.shareToken;
+          if (alreadySigned || tokenMismatch || (expiry != null && DateTime.now().isAfter(expiry))) {
+            res.statusCode = HttpStatus.gone;
+            res.headers.contentType = ContentType.json;
+            res.write(jsonEncode({'error': 'This review link has expired, been replaced, or the document is already signed.'}));
+            await res.close();
+            return;
+          }
+        }
+      } else {
+        final q = _appState!.quotes.where((q) => q.id == docId).firstOrNull;
+        if (q != null) {
+          final alreadySigned = (q.signatureData ?? '').isNotEmpty;
+          final expiry = q.shareTokenExpiry;
+          final tokenMismatch = q.shareToken == null ||
+              q.shareToken!.isEmpty || submittedToken != q.shareToken;
+          if (alreadySigned || tokenMismatch || (expiry != null && DateTime.now().isAfter(expiry))) {
+            res.statusCode = HttpStatus.gone;
+            res.headers.contentType = ContentType.json;
+            res.write(jsonEncode({'error': 'This review link has expired, been replaced, or the document is already signed.'}));
+            await res.close();
+            return;
+          }
+        }
+      }
+      if (exists) {
+        final String clientName;
+        if (isInvoice) {
+          _appState!.markInvoiceSigned(docId, sigBase64, signedAt, meta);
+          clientName =
+              _appState!.invoices.firstWhere((i) => i.id == docId).clientName;
+        } else {
+          _appState!.markQuoteSigned(docId, sigBase64, signedAt, meta);
+          clientName =
+              _appState!.quotes.firstWhere((q) => q.id == docId).clientName;
+        }
+        _appState!.announceSignatureApplied(clientName, docId, meta);
+      }
+
+      final who = meta.signerName ?? 'Client';
+      final evidence = <String>[
+        if (meta.signerPhone != null) 'WhatsApp ${meta.signerPhone}',
+        if (meta.location != null) 'Location ${meta.location}',
+        if (meta.device != null) meta.device!,
+      ];
+
+      try {
+        await NotificationService().showInstantNotification(
+          id: docId.hashCode,
+          title: exists ? '$docType signed by $who ✍️' : '$docType signature received',
+          body: exists
+              ? '$who approved $docType #$docId. '
+                  '${evidence.isEmpty ? 'PDF updated in QuotiMate.' : '${evidence.join(' · ')}.'}'
+              : 'Signature for $docType #$docId arrived but that document is not in this app.',
+        );
+      } catch (e) {
+        debugPrint('Notification notice: $e');
+      }
+
+      res.statusCode = HttpStatus.ok;
+      res.headers.contentType = ContentType.json;
+      res.write(jsonEncode({
+        'success': true,
+        'applied': exists,
+        'docId': docId,
+        'docType': docType,
+        'message': exists
+            ? 'Signature recorded and applied in QuotiMate app.'
+            : 'Signature received but $docType #$docId is not open in QuotiMate.',
+      }));
+      await res.close();
+    } catch (e) {
+      debugPrint('Error handling sign API: $e');
+      res.statusCode = HttpStatus.internalServerError;
+      res.headers.contentType = ContentType.json;
+      res.write(jsonEncode({'error': e.toString()}));
+      await res.close();
+    }
+  }
+
+  static String _htmlEscape(String value) => value
+      .replaceAll('&', '&amp;')
+      .replaceAll('<', '&lt;')
+      .replaceAll('>', '&gt;')
+      .replaceAll('"', '&quot;')
+      .replaceAll("'", '&#39;');
+
+  /// A clean "expired / already signed" page shown instead of the signing pad.
+  static String _expiredHtml({
+    required String docType,
+    required String docId,
+    required String companyName,
+    required bool alreadySigned,
+    String? signerName,
+    DateTime? signedAt,
+  }) {
+    final title = alreadySigned ? '✅ Already Signed' : '⏰ Link Expired';
+    final safeType = _htmlEscape(docType);
+    final safeId = _htmlEscape(docId);
+    final safeCompany = _htmlEscape(companyName);
+    final safeSigner = _htmlEscape(signerName ?? '');
+    final detail = alreadySigned
+        ? 'This $safeType was already signed${safeSigner.isNotEmpty ? ' by <strong>$safeSigner</strong>' : ''}${signedAt != null ? ' on ${signedAt.toLocal().toString().substring(0, 16)}' : ''}. No further signatures are accepted.'
+        : 'This review link has expired. Please contact $safeCompany for a fresh link.';
+    return '''<!DOCTYPE html><html lang="en"><head>
+<meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>$title — $safeType $safeId</title>
+<style>body{font-family:sans-serif;background:#0f172a;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;}
+.card{background:#fff;border-radius:16px;padding:40px 32px;max-width:460px;text-align:center;box-shadow:0 10px 40px rgba(0,0,0,.3);}
+h1{font-size:48px;margin:0 0 12px}h2{color:#1E2733;font-size:22px;margin:0 0 16px}
+p{color:#475569;line-height:1.6;font-size:15px}
+.badge{display:inline-block;padding:6px 16px;border-radius:20px;font-size:13px;font-weight:700;margin-top:20px;}
+.signed{background:#d1fae5;color:#065f46}.expired{background:#fef3c7;color:#92400e}</style></head>
+<body><div class="card">
+<h1>${alreadySigned ? '✅' : '⏰'}</h1>
+<h2>$title</h2>
+<p>$detail</p>
+<p style="font-size:13px;color:#94a3b8;margin-top:12px">$safeType #$safeId &bull; $safeCompany</p>
+<span class="badge ${alreadySigned ? 'signed' : 'expired'}">${alreadySigned ? 'Signed & Sealed' : 'Link Expired'}</span>
+</div></body></html>''';
+  }
+}
+).hasMatch(submittedHash) ||
           !AppState.verifySignatureHash(sigBase64, submittedHash)) {
         res.statusCode = HttpStatus.badRequest;
         res.headers.contentType = ContentType.json;
         res.write(jsonEncode({'error': 'Signature integrity check failed.'}));
+        await res.close();
+        return;
+      }
+      try {
+        final rawSignature = sigBase64.contains(',')
+            ? sigBase64.substring(sigBase64.indexOf(',') + 1)
+            : sigBase64;
+        final signatureBytes = base64Decode(rawSignature);
+        if (signatureBytes.isEmpty ||
+            signatureBytes.length < 8 ||
+            signatureBytes[0] != 0x89 ||
+            signatureBytes[1] != 0x50 ||
+            signatureBytes[2] != 0x4E ||
+            signatureBytes[3] != 0x47) {
+          throw const FormatException('Signature is not a PNG image.');
+        }
+      } catch (_) {
+        res.statusCode = HttpStatus.badRequest;
+        res.headers.contentType = ContentType.json;
+        res.write(jsonEncode({'error': 'Invalid signature image.'}));
         await res.close();
         return;
       }
