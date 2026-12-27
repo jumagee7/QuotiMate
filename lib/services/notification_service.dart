@@ -1061,10 +1061,19 @@ class NotificationService {
   }
 
   int _generateId(String stringId, {String suffix = ''}) {
-    // Generate a unique integer ID from a string ID (like 'e1' or 't2').
-    // Masked to a positive 32-bit value: Dart hashCode is 64-bit on Android but
-    // the native side expects a Java int.
-    return '$stringId$suffix'.hashCode & 0x7FFFFFFF;
+    // Dart's String.hashCode is not a persistence format and is not guaranteed
+    // to remain stable between process launches. Android identifies scheduled
+    // PendingIntents by this integer, so a different hash after a restart can
+    // leave old alarms orphaned and make cancellation/re-arming unreliable.
+    // FNV-1a gives the same positive 31-bit ID on every launch and device.
+    const int offsetBasis = 0x811C9DC5;
+    const int prime = 0x01000193;
+    var hash = offsetBasis;
+    for (final unit in '$stringId$suffix'.codeUnits) {
+      hash ^= unit;
+      hash = (hash * prime) & 0xFFFFFFFF;
+    }
+    return hash & 0x7FFFFFFF;
   }
 
   /// Schedules a task reminder at its due time, optionally with a quiet
@@ -1078,7 +1087,9 @@ class NotificationService {
     bool alarm = false,
     bool buzz = true,
   }) async {
-    await cancelReminder(id);
+    // Do not delete a working Android alarm before its replacement has
+    // been accepted. If scheduling is rejected (for example by OEM power
+    // management), the old PendingIntent must remain armed.
     final results = <ArmResult>[];
 
     if (leadMinutes > 0) {
@@ -1106,6 +1117,16 @@ class NotificationService {
       alarm: alarm,
       buzz: buzz,
     ));
+
+    // Remove only obsolete slots. A past target should no longer ring, while
+    // a failed future replacement keeps its previous alarm intact.
+    if (leadMinutes <= 0 ||
+        !dueDate.subtract(Duration(minutes: leadMinutes)).isAfter(DateTime.now())) {
+      await _cancelReminderSuffix(id, '_before');
+    }
+    if (!dueDate.isAfter(DateTime.now())) {
+      await _cancelReminderSuffix(id, '_start');
+    }
 
     return _combine(results);
   }
@@ -1137,9 +1158,9 @@ class NotificationService {
     if (!_initialized) await init();
     if (!_isSupported) return const ArmResult(ArmStatus.unsupported);
 
-    // Re-arming with a shorter lead must not leave the previous 'before' alarm.
-    await cancelReminder(id);
-
+    // Preserve already-armed PendingIntents until their replacements have
+    // been accepted by Android. Obsolete slots are cleaned up individually
+    // after evaluating their new target times below.
     final results = <ArmResult>[];
     final now = DateTime.now();
 
@@ -1180,6 +1201,10 @@ class NotificationService {
       alarm: alarm,
       buzz: buzz,
     ));
+
+    if (!dayStart.isAfter(now)) await _cancelReminderSuffix(id, '_day');
+    if (!beforeStart.isAfter(now)) await _cancelReminderSuffix(id, '_before');
+    if (!startTime.isAfter(now)) await _cancelReminderSuffix(id, '_start');
 
     return _combine(results);
   }
@@ -1280,15 +1305,19 @@ class NotificationService {
     return '${dt.hour.toString().padLeft(2, '0')}:${dt.minute.toString().padLeft(2, '0')}';
   }
 
+  Future<void> _cancelReminderSuffix(String id, String suffix) async {
+    if (!_initialized || !_isSupported) return;
+    try {
+      await _localNotifications.cancel(id: _generateId(id, suffix: suffix));
+    } catch (e) {
+      debugPrint('cancel($id$suffix) failed: $e');
+    }
+  }
+
   Future<void> cancelReminder(String id) async {
     if (!_initialized || !_isSupported) return;
-    // Never let a cancel failure abort the re-arm that follows it.
     for (final suffix in const ['_day', '_before', '_start']) {
-      try {
-        await _localNotifications.cancel(id: _generateId(id, suffix: suffix));
-      } catch (e) {
-        debugPrint('cancel($id$suffix) failed: $e');
-      }
+      await _cancelReminderSuffix(id, suffix);
     }
   }
 

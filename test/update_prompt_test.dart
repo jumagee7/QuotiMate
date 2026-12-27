@@ -61,9 +61,13 @@ void main() {
       installedVersion: '1.0.1+2',
     )));
 
-    final button = tester.widget<FilledButton>(
-      find.ancestor(of: find.text('Update now'), matching: find.byType(FilledButton)),
+    final updateButton = find.ancestor(
+      of: find.text('Update now'),
+      matching: find.byWidgetPredicate(
+        (widget) => widget is ButtonStyleButton && widget is! OutlinedButton,
+      ),
     );
-    expect(button.onPressed, isNull);
+    expect(updateButton, findsOneWidget);
+    expect(tester.widget<ButtonStyleButton>(updateButton).onPressed, isNull);
   });
 }

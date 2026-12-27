@@ -64,6 +64,8 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
   final List<AppNotification> _notifications = [];
   final Set<String> _seenScheduleStates = {};
   Timer? _scheduleTicker;
+  DateTime? _lastScheduleCheckpointAt;
+  static const String _scheduleCheckpointKey = 'quotimate_last_schedule_checkpoint_ms';
 
   // ── Alert delivery health (last read from Android) ────────────────────────
   AlarmHealth? _alarmHealth;
@@ -169,6 +171,10 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
     }
     _seedNotifications();
     await _rescheduleAllNotifications();
+    // Recover reminders whose due time passed while the app/device was not
+    // running. Android's boot receiver normally restores the original alarm;
+    // this is the safety net if the OEM or OS failed to deliver it.
+    await _recoverSchedulesMissedWhileStopped();
     await refreshAlarmHealth();
     _startScheduleTicker();
 
@@ -912,6 +918,7 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
       const Duration(seconds: 30),
       (_) {
         _checkScheduleStates();
+        _checkpointScheduleTime();
         syncAwaitingSignatures();
       },
     );
@@ -926,6 +933,7 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
     // a background re-arm can fail on OEM battery savers, wiping working alarms.
     if (state != AppLifecycleState.resumed) return;
     _checkScheduleStates();
+    _checkpointScheduleTime(force: true);
     syncAwaitingSignatures();
     _rescheduleAllNotifications();
     // Re-request battery optimization exclusion silently on resume — if the user
@@ -935,6 +943,78 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
     // The user may just have come back from a settings screen; re-read the
     // switches so the banner disappears as soon as the blocker is cleared.
     refreshAlarmHealth();
+  }
+
+  /// Emits a fallback for task/event alarms that became due after the
+  /// previous app checkpoint but before this process started again. The
+  /// timestamp is persisted while the app is alive, so ordinary old overdue
+  /// tasks are not replayed every time the user opens QuotiMate.
+  Future<void> _recoverSchedulesMissedWhileStopped() async {
+    if (!notificationsEnabled) return;
+
+    final prefs = await SharedPreferences.getInstance();
+    final previousMs = prefs.getInt(_scheduleCheckpointKey);
+    final now = DateTime.now();
+    // First launch has no reliable "app was last alive" boundary. Establish
+    // one without replaying historical tasks imported from older versions.
+    if (previousMs == null) {
+      await prefs.setInt(_scheduleCheckpointKey, now.millisecondsSinceEpoch);
+      _lastScheduleCheckpointAt = now;
+      return;
+    }
+
+    final previous = DateTime.fromMillisecondsSinceEpoch(previousMs);
+    if (previous.isBefore(now)) {
+      for (final task in _tasks) {
+        if (task.status == TaskStatus.done ||
+            !task.dueDate.isAfter(previous) ||
+            task.dueDate.isAfter(now)) {
+          continue;
+        }
+        await _postMissedAlarmFallback(
+          itemId: task.id,
+          title: task.alarmEnabled ? '⏰ Missed task alarm' : '🔔 Task reminder',
+          body: task.title,
+          payload: 'task:${task.id}',
+          isAlarm: task.alarmEnabled,
+        );
+      }
+
+      for (final event in _events) {
+        if (!event.startTime.isAfter(previous) ||
+            event.startTime.isAfter(now)) {
+          continue;
+        }
+        await _postMissedAlarmFallback(
+          itemId: event.id,
+          title: event.alarmEnabled ? '⏰ Missed event alarm' : '🔔 Event reminder',
+          body: event.title,
+          payload: 'event:${event.id}',
+          isAlarm: event.alarmEnabled,
+        );
+      }
+    }
+
+    await prefs.setInt(_scheduleCheckpointKey, now.millisecondsSinceEpoch);
+    _lastScheduleCheckpointAt = now;
+  }
+
+  /// Stores a lightweight "last alive" marker. A one-minute throttle avoids
+  /// writing preferences on every 30-second schedule tick.
+  Future<void> _checkpointScheduleTime({bool force = false}) async {
+    final now = DateTime.now();
+    final last = _lastScheduleCheckpointAt;
+    if (!force && last != null &&
+        now.difference(last) < const Duration(minutes: 1)) {
+      return;
+    }
+    _lastScheduleCheckpointAt = now;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setInt(_scheduleCheckpointKey, now.millisecondsSinceEpoch);
+    } catch (e) {
+      debugPrint('Could not persist schedule checkpoint: $e');
+    }
   }
 
   void _baselineScheduleStates() {

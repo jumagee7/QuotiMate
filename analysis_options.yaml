@@ -14,6 +14,7 @@ analyzer:
     - ios/**
     - web/**
     - windows/**
+    - mock_plugins/**
 include: package:flutter_lints/flutter.yaml
 
 linter:
